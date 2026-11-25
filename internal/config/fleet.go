@@ -146,7 +146,7 @@ func loadFleetCerts(svc *Service, certDir string, row lease.Row) error {
 	if err != nil {
 		return errors.New("bad_cert")
 	}
-	keyPEM, err := ReadTrusted(keyPath, maxCert)
+	keyPEM, err := ReadSecret(keyPath, maxCert)
 	if err != nil {
 		return errors.New("bad_cert")
 	}

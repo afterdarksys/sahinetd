@@ -45,7 +45,7 @@ func serviceCert(svc Service) (tls.Certificate, error) {
 		if err != nil {
 			return tls.Certificate{}, errors.New("bad_cert")
 		}
-		keyPEM, err = ReadTrusted(svc.KeyFile, maxCert)
+		keyPEM, err = ReadSecret(svc.KeyFile, maxCert)
 		if err != nil {
 			return tls.Certificate{}, errors.New("bad_cert")
 		}

@@ -13,11 +13,19 @@ import (
 // certificate. ReadTrusted opens with O_NOFOLLOW, refuses a symlink, and
 // refuses that owner and mode. It does not walk parents up to /, so a sticky
 // world-writable directory is not itself a failure. It does not prove the
-// file stays unchanged after the read.
+// file stays unchanged after the read. A private key (ReadSecret) must also
+// be unreadable by group and other (key_perm): an exec child running as
+// another uid must never read a TLS key.
 
 // ReadTrusted reads a regular file the euid or root owns, with no group or
 // other write bit. max is the byte cap. A larger file is file_size.
-func ReadTrusted(path string, max int64) ([]byte, error) {
+func ReadTrusted(path string, max int64) ([]byte, error) { return readTrusted(path, max, false) }
+
+// ReadSecret is ReadTrusted for a private key: no group or other read bit
+// either.
+func ReadSecret(path string, max int64) ([]byte, error) { return readTrusted(path, max, true) }
+
+func readTrusted(path string, max int64, secret bool) ([]byte, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EMLINK) {
@@ -36,6 +44,9 @@ func ReadTrusted(path string, max int64) ([]byte, error) {
 	}
 	if st.Mode&0o022 != 0 {
 		return nil, errors.New("config_perm")
+	}
+	if secret && st.Mode&0o044 != 0 {
+		return nil, errors.New("key_perm")
 	}
 	uid := uint32(os.Geteuid())
 	if st.Uid != 0 && st.Uid != uid {

@@ -635,7 +635,7 @@ func checkMaterial(svc *Service) error {
 	if _, err := ReadTrusted(svc.CertFile, maxCert); err != nil {
 		return fmt.Errorf("bad_cert: %w", err)
 	}
-	if _, err := ReadTrusted(svc.KeyFile, maxCert); err != nil {
+	if _, err := ReadSecret(svc.KeyFile, maxCert); err != nil {
 		return fmt.Errorf("bad_cert: %w", err)
 	}
 	if _, err := tls.LoadX509KeyPair(svc.CertFile, svc.KeyFile); err != nil {
