@@ -1,0 +1,11 @@
+{
+  "name": "sinetd-dirs",
+  "exec": ["/usr/local/sbin/sinetd", "setup-dirs", "--config", "/etc/sinetd/sinetd.toml"],
+  "type": "oneshot",
+  "ready": "exit",
+  "restart": "no",
+  "boot": true,
+  "timeout": "10s",
+  "execution": {"uid": 0, "gid": 0, "directory": "/"},
+  "pids_max": 16
+}

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -158,5 +159,48 @@ func TestReloadHangsUpSleep(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("sleep still running")
+	}
+}
+
+// setup-dirs: usage errors are 2; a file without run_as is 1 with the
+// reason; --print names each directory and the tmpfiles line and makes
+// nothing.
+func TestSetupDirsCommand(t *testing.T) {
+	if code, _, _ := runCapture(t, "setup-dirs", "extra"); code != 2 {
+		t.Fatalf("extra argument: %d", code)
+	}
+	if code, _, _ := runCapture(t, "setup-dirs", "--bogus"); code != 2 {
+		t.Fatalf("unknown flag: %d", code)
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := filepath.Join(dir, "state")
+	body := "version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\npid_file = \"" + filepath.Join(st, "sinetd.pid") + "\"\n"
+	code, _, errText := runCapture(t, "setup-dirs", "--config", writeConfig(t, body))
+	if code != 1 || !strings.Contains(errText, "run_as_required: [daemon] run_as") {
+		t.Fatalf("no run_as: %d %q", code, errText)
+	}
+	ids := strconv.Itoa(os.Geteuid()) + ":" + strconv.Itoa(os.Getegid())
+	if os.Geteuid() == 0 {
+		ids = "65532:65532"
+	}
+	cfg := writeConfig(t, body+"run_as = \""+ids+"\"\n")
+	code, out, errText := runCapture(t, "setup-dirs", "--print", "--config", cfg)
+	if code != 0 || !strings.Contains(out, "create "+st+" "+ids+" 0700\n") || !strings.Contains(out, "d "+st+" 0700 "+strings.Replace(ids, ":", " ", 1)+" -\n") {
+		t.Fatalf("--print: %d %q %q", code, out, errText)
+	}
+	if _, err := os.Lstat(st); !os.IsNotExist(err) {
+		t.Fatalf("--print made %s: %v", st, err)
+	}
+	if os.Geteuid() != 0 {
+		code, out, errText = runCapture(t, "setup-dirs", "--config", cfg)
+		if code != 1 || !strings.Contains(errText, "root_required") || !strings.Contains(out, "create "+st) {
+			t.Fatalf("as a user: %d %q %q", code, out, errText)
+		}
+		if _, err := os.Lstat(st); !os.IsNotExist(err) {
+			t.Fatalf("made %s as a user: %v", st, err)
+		}
 	}
 }

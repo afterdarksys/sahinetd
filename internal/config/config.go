@@ -51,8 +51,10 @@ type File struct {
 	ControlPub   string
 	GrantSocket  string
 	UpstreamRoot string
-	CertDir      string
-	PIDFile      string
+	// UpstreamRootSet is whether the file names upstream_root itself.
+	UpstreamRootSet bool
+	CertDir         string
+	PIDFile         string
 	// NonceFile holds consumed lease nonces across restarts (fleet).
 	NonceFile string
 	// RunAs is set when the file names run_as, the uid and gid the daemon
@@ -228,6 +230,7 @@ func parse(body []byte, path string) (*File, error) {
 		NonceFile:    raw.Daemon.NonceFile,
 		Services:     make([]Service, 0, len(raw.Service)),
 	}
+	f.UpstreamRootSet = f.UpstreamRoot != ""
 	if f.UpstreamRoot == "" {
 		f.UpstreamRoot = "/run/sinetd/upstreams"
 	}

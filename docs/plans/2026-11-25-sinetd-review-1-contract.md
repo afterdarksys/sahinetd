@@ -570,6 +570,40 @@ Checked in a privileged container with `sleep infinity` as PID 1 and no `--init`
 
 Removing the loop still survives the tests: `Close` cancels every slot first and the cancel kills each child through the same `killGroup`, asynchronously, from os/exec's context watcher. Nothing makes that kill finish before the process exits, so the synchronous loop stays, as the reviewer asked. Making `Close` wait for it deterministically would mean waiting for every `runChild` to reap its child (up to `WaitDelay` each), a change to shutdown timing for the owner to decide; not done.
 
+### Q5 (feature): `sinetd setup-dirs`
+
+`/run` is a tmpfs and the sandboxed daemon cannot create its state directory there, so the owner asked for a command that does, run as root at boot.
+
+- `sinetd setup-dirs [--config path] [--print]` (`cmd/sinetd`, `serve/setupdirs.go`). The owner is `[daemon] run_as` (`run_as_required` without it, `root_refused` for uid or gid 0). The directories are exactly those the daemon checks at start (`stateDirs`): of `grant_socket` and `nonce_file` (fleet), `pid_file`, a Unix metrics socket, and `upstream_root` when used (a local proxy with a Unix upstream, or `upstream_root` named in a fleet file; `config.File.UpstreamRootSet` is new for this). Mode `0700`, or `0711` at or above `upstream_root`; missing parents `root:root 0755`.
+- **Never by path.** From `/`, each component is opened with `openat(O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)` relative to the one before; a missing one is made by `mkdirat` in that directory (0700, then `fchown` and `fchmod` on the opened fd); `EEXIST` from a race is opened and checked like any existing one.
+- **The same rules as the daemon.** `checkStateDir`'s two checks are now `parentRule` and `leafRule`, which both use, with the run_as uid as the daemon. An existing directory that breaks one, a symlink and a non-directory are refused with the reason (`state_dir`, exit 1) and left unchanged. It is stricter in one way: a symlink anywhere on the path is refused, where the daemon resolves links above the state directory. A passing directory is never changed, so a second run is a no-op.
+- `--print` changes nothing and prints `create`, `ok` or `refuse` per directory and the `systemd-tmpfiles` lines. Applying as a user other than root prints the same and is `root_required` (exit 1). Usage errors are 2.
+- **Unit: `units/sinetd-dirs.json`**, a `oneshot`/`exit` boot unit running `/usr/local/sbin/sinetd setup-dirs --config /etc/sinetd/sinetd.toml` as uid and gid 0, `restart` `no`, `timeout` 10 s, `pids_max` 16. `units/sinetd.json` gains `"needs": ["sinetd-dirs"]`, so the daemon starts only after it exited 0.
+  - **Decision for the owner: no sandbox.** The brief asked for the tightest sandbox (read `/etc/sinetd` and `/usr`, write `/run`). sahinit refuses any sandbox on a root unit (`sandbox_root`, checked: `sahinit plan --dir` on the unit with that sandbox exits 2 `sandbox_root`), and its capability allowlist (`net_bind_service`, `setuid`, `setgid`) has no `chown`, so the job cannot run as another uid either. What bounds it is the program: it acts only on the config's paths, by fd, without following links. Options if that is not enough: a sahinit feature for root units (Landlock without the uid rule), or tmpfiles.
+  - `essential` is left at its default (the value of `boot`), as for `sinetd.json`: under `--boot-strict` a failure sends the host to recovery.
+- **Checked with sahinit's loader.** In a scratch clone of `sash-init-sock` at `8fdc66a` (the worktree untouched): `sahinit plan --dir` on a directory holding both units exits 0 (`cgroup_trusted sinetd.json`, `cgroup_trusted sinetd-dirs.json`, order `sinetd-dirs`, `sinetd`).
+- **Under the real launcher** (that clone, a scratch test like batch P's, privileged `--init` container): sahinit's `unit.Parse` reads `sinetd-dirs.json` and its exec runs as root, creating `/run/sinetd 65532:65532 0700` (a second run prints no `create`); then `sandbox.Launch` starts the static (`CGO_ENABLED=0`) sinetd from `sinetd.json` in fleet mode: claim `no_new_privs,landlock_v5,caps,id_filter`; `grant.sock` and `metrics.sock` bound 0600; a signed grant with four exec rows gets an `ok` receipt with 4 listeners; the probe child is 70001 with every set 0 but the bounding set, NoNewPrivs 1, Seccomp 2, fds 0 to 2, EPERM on signalling the daemon and `setresuid(0)`; an idle `sleep` child ends after 1.005 s; a 70001 process looping `kill(-1, SIGSTOP)` for 6 s while connecting to its own service stops 40 helpers, the 70002 service answers during and after, all 80 stopped helpers end with `child_timeout`, no 70001 process is left, no `kill_failed`, and the daemon still holds `0x4c0` with Seccomp 2.
+
+Tests (`serve/setupdirs_test.go`, `serve/setupdirs_linux_test.go`, `cmd/sinetd/main_test.go`):
+- `TestSetupDirsLayout` (root): a fleet file with grant socket, nonces, pid file and a named `upstream_root` in `run/sinetd` and a metrics socket in `run/sinetd/m`, `run` missing: `run` `0:0 0755`, `run/sinetd` `65532:65532 0711`, `m` `0700`, `upstreams` `0711`; then **`checkStateDir` on each, in a process running as 65532, passes**; a second run prints no `create` and changes nothing.
+- `TestSetupDirsRefuses` (root): a symlinked state directory, a symlinked parent, a file, owner 12345, mode 0770, a 0777 parent, a parent owned by 12345: each `state_dir` with its reason, the path unchanged, nothing made beneath.
+- `TestSetupDirsPrint` (root or not): nothing is made; the `create` and tmpfiles lines are printed. `TestSetupDirsNotRoot` (as a user): `root_required`, the plan printed, nothing made. `TestSetupDirsRunAs`: `run_as_required`, `root_refused` for `0:x` and `x:0`. `TestStateDirsList`: local, local with a Unix upstream, fleet, fleet with `upstream_root`.
+- `TestSetupDirsCommand`: exit 2 for an extra argument or unknown flag, 1 with the reason without `run_as`, `--print` output, and as a user exit 1 with nothing made.
+
+| Mutation | Result |
+| --- | --- |
+| `leafRule` without the owner check / without the mode check | killed (`TestSetupDirsRefuses` owner / group-writable) |
+| `parentRule` without the writable check / without the owner check | killed (`TestSetupDirsRefuses` writable parent / parent owner) |
+| follow links (no `O_NOFOLLOW`) | killed (symlink: wrong reason; symlinked parent: made a directory through the link) |
+| no check of an existing directory | killed (four refusal cases) |
+| `--print` applies | killed (`TestSetupDirsPrint`) |
+| run_as uid or gid 0 allowed | killed (`TestSetupDirsRunAs`) |
+| no root check (as uid 1000) | killed (`TestSetupDirsNotRoot`, `TestSetupDirsCommand`) |
+| always 0700 / no `fchmod` / no `fchown` | killed (`TestSetupDirsLayout`; without `fchmod` the 65532 `checkStateDir` is EACCES under the 0700 parent) |
+| no grant and nonce directories in fleet | killed (`TestStateDirsList`) |
+
+Accepted as untestable: `fchown`/`fchmod` by path instead of by fd differs only if the directory is swapped between the calls, a race no test reaches on demand; every parent on the way is root's or the daemon's and not writable by anyone else, so only root or the daemon could swap it.
+
 ## Integration points (raised before the review)
 
 1. **Caps under sahinit.** This is the decision above, and it is folded into batch P.

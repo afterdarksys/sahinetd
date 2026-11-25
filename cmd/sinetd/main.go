@@ -1,5 +1,6 @@
 // Command sinetd is the SAH inetd. It checks a config, runs the daemon,
-// reloads it, or reports one allow-list decision.
+// reloads it, reports one allow-list decision, or creates the daemon's
+// state directories.
 package main
 
 import (
@@ -44,6 +45,8 @@ func run(args []string) int {
 		return cmdReload(args[1:])
 	case "debug":
 		return cmdDebug(args[1:])
+	case "setup-dirs":
+		return cmdSetupDirs(args[1:])
 	default:
 		usage()
 		return 2
@@ -51,7 +54,7 @@ func run(args []string) int {
 }
 
 func usage() {
-	fmt.Fprintln(stderr, "usage: sinetd check|run|reload|debug [--config path]")
+	fmt.Fprintln(stderr, "usage: sinetd check|run|reload|debug|setup-dirs [--config path]")
 }
 
 func fail(err error) int {
@@ -155,6 +158,36 @@ func cmdDebug(args []string) int {
 		return fail(err)
 	}
 	fmt.Fprintln(stdout, d)
+	return 0
+}
+
+// cmdSetupDirs creates the state directories the daemon checks at start,
+// owned by run_as (serve.SetupDirs). It runs as root, at boot, before the
+// sandboxed daemon. --print changes nothing. A failure prints its whole
+// message, which says what is wrong, not only the code.
+func cmdSetupDirs(args []string) int {
+	fs := newSet("setup-dirs")
+	cfg := fs.String("config", defaultConfig, "config path")
+	print := fs.Bool("print", false, "print what would be done")
+	if err := fs.Parse(args); err != nil {
+		usage()
+		return 2
+	}
+	if fs.NArg() != 0 {
+		usage()
+		return 2
+	}
+	f, err := config.Load(*cfg)
+	if err != nil {
+		return fail(err)
+	}
+	if err := serve.SetupDirs(f, !*print, stdout); err != nil {
+		if serve.Code(err) == "backend" {
+			return fail(err)
+		}
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	return 0
 }
 

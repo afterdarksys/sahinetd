@@ -5,6 +5,7 @@
   "ready": "notify",
   "restart": "on-failure",
   "boot": true,
+  "needs": ["sinetd-dirs"],
   "timeout": "10s",
   "execution": {"uid": 65532, "gid": 65532, "directory": "/"},
   "sandbox": {

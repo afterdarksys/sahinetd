@@ -22,6 +22,9 @@ func TestMain(m *testing.M) {
 		case "stopall":
 			runStopAll(os.Args[2])
 			os.Exit(0)
+		case "statedir":
+			runStateDirCheck(os.Args[2:])
+			os.Exit(0)
 		case "echo", "accept", "udp", "hold", "block", "stderrspam", "udpall":
 			runHelper(os.Args[1])
 			os.Exit(0)

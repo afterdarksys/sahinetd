@@ -27,7 +27,8 @@ import (
 // must not be a link. A missing directory is created mode 0700 where the
 // daemon can create it; under sahinit it cannot (the Landlock helper opens
 // every read_write and socket path before the start), so /run/sinetd must
-// exist first, made by the host's boot (tmpfiles) as the daemon's. It does
+// exist first, made at boot by `sinetd setup-dirs` (setupdirs.go, which
+// applies the same parentRule and leafRule) or tmpfiles. It does
 // not check the files inside: the daemon writes them 0600 (0644 for the pid
 // file) by temp file and rename. It does not stop root, or a process
 // running as the daemon's uid, which is no child.
@@ -49,11 +50,8 @@ func checkStateDir(dir string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if st.Uid != 0 && st.Uid != euid {
-			return "", fmt.Errorf("state_dir: %s owner", p)
-		}
-		if st.Mode&0o022 != 0 && st.Mode&syscall.S_ISVTX == 0 {
-			return "", fmt.Errorf("state_dir: %s writable", p)
+		if err := parentRule(p, st.Uid, uint32(st.Mode), euid); err != nil {
+			return "", err
 		}
 		if p == "/" || p == "." {
 			break
@@ -69,10 +67,36 @@ func checkStateDir(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if st.Uid != euid || st.Mode&0o022 != 0 {
-		return "", fmt.Errorf("state_dir: %s owner or mode", dir)
+	if err := leafRule(dir, st.Uid, uint32(st.Mode), euid); err != nil {
+		return "", err
 	}
 	return dir, nil
+}
+
+// parentRule is the rule for a directory above a state directory: owned
+// by root or the daemon (owner), and not group- or other-writable unless
+// it is sticky, where no other user can rename or remove what the daemon
+// owns. checkStateDir and setup-dirs both apply it.
+func parentRule(p string, uid, mode, owner uint32) error {
+	if uid != 0 && uid != owner {
+		return fmt.Errorf("state_dir: %s is owned by uid %d, not root or %d", p, uid, owner)
+	}
+	if mode&0o022 != 0 && mode&syscall.S_ISVTX == 0 {
+		return fmt.Errorf("state_dir: %s is group- or other-writable (mode %04o) and not sticky", p, mode&0o7777)
+	}
+	return nil
+}
+
+// leafRule is the rule for a state directory itself: owned by the daemon
+// (owner) and not group- or other-writable.
+func leafRule(p string, uid, mode, owner uint32) error {
+	if uid != owner {
+		return fmt.Errorf("state_dir: %s is owned by uid %d, not %d", p, uid, owner)
+	}
+	if mode&0o022 != 0 {
+		return fmt.Errorf("state_dir: %s is group- or other-writable (mode %04o)", p, mode&0o7777)
+	}
+	return nil
 }
 
 // stateFile is path in its checked state directory, with that
