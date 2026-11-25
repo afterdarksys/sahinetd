@@ -36,15 +36,12 @@ import (
 var killMu sync.Mutex
 
 // startDumpable is the dumpable flag the daemon started with (1 unless
-// started from a set-id program). Every uid change in this process's
-// memory clears it: the kill thread's euid round trip, and also each
-// spawn, since Go forks with CLONE_VM|CLONE_VFORK and the child's
-// setgroups, setgid and setuid run on the shared mm until it execs. With
-// it cleared, /proc/<daemon> is root's and `sinetd reload` as the daemon's
-// uid gets pid_mismatch. redumpable puts it back. A same-uid process still
-// cannot ptrace a child in that window: the child holds the daemon's
-// capabilities until the helper drops them, and the kernel refuses a
-// tracer whose permitted set does not cover the target's.
+// started from a set-id program). The kill thread's euid round trip
+// clears it. A spawn no longer does: Go forks with CLONE_VM|CLONE_VFORK,
+// but the forked child changes no id before it execs the helper, which
+// changes its ids in its own memory (child_linux.go). With the flag
+// cleared, /proc/<daemon> is root's and `sinetd reload` as the daemon's
+// uid gets pid_mismatch. redumpable puts it back.
 var startDumpable, startDumpableErr = unix.PrctlRetInt(unix.PR_GET_DUMPABLE, 0, 0, 0, 0)
 
 // redumpable restores startDumpable if a uid change cleared it.

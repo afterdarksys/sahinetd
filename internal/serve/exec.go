@@ -16,6 +16,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// childStatusWait bounds how long a spawn waits for the helper's answer.
+const childStatusWait = 5 * time.Second
+
 // Threats: the child environment is only SIN_SERVICE, SIN_PROTO, SIN_LOCAL,
 // and SIN_PEER. No payload is logged. UDP exec peeks one datagram and gates
 // that peer before the handoff. Once the child owns the socket, later
@@ -24,7 +27,9 @@ import (
 // An empty allow list never spawns. A requested uid that cannot be dropped
 // does not exec, and on Linux every child passes through the helper
 // (child_linux.go), which drops every capability before the service runs;
-// a helper that reports a failure on its status pipe ran nothing.
+// a helper that reports a failure on its status pipe ran nothing. No uid
+// change runs in the forked child before its exec: a service-uid process
+// can stall only a helper of its own service, never the daemon's spawning.
 
 func (s *Server) serveWaitExec(ctx context.Context, sl *slot) {
 	for {
@@ -236,21 +241,14 @@ func (s *Server) runChild(ctx context.Context, svc config.Service, stdin *os.Fil
 		if e := closeErr(stdin); e != nil {
 			return e
 		}
-		// EPERM from setgroups, setgid or setuid: the daemon lacks the
-		// capability, or the supervisor's id filter refused the id.
-		if errors.Is(startErr, syscall.EPERM) {
-			return errors.New("drop_denied")
-		}
+		// The ids change in the helper, which reports drop_denied itself,
+		// so a failed Start is the helper's own exec or the fork.
 		if svc.UID >= 0 || status != nil {
 			return errors.New("drop_failed")
 		}
 		return errors.New("exec_not_found")
 	}
 	pid := cmd.Process.Pid
-	// The child's uid change ran on this process's memory (vfork).
-	if e := redumpable(); e != nil {
-		s.logCode(svc.Name, e)
-	}
 	if clog != nil {
 		clog.pid.Store(int64(pid))
 	}
@@ -312,11 +310,13 @@ func (s *Server) runChild(ctx context.Context, svc config.Service, stdin *os.Fil
 
 // childStatus reads the helper's status pipe to its end and closes it. An
 // empty read means the service was exec'd. A code the helper wrote, a read
-// error or no answer within 5 seconds is a failure; only known codes are
-// passed on.
+// error or no answer within childStatusWait is a failure; only known codes
+// are passed on. No answer (child_timeout) is also a helper that a process
+// of the service's uid stopped after the helper's uid change: the caller
+// kills it, which SIGKILL does to a stopped process too.
 func childStatus(r *os.File) string {
 	defer r.Close()
-	if err := r.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	if err := r.SetReadDeadline(time.Now().Add(childStatusWait)); err != nil {
 		return "drop_failed"
 	}
 	var buf [64]byte
@@ -328,13 +328,16 @@ func childStatus(r *os.File) string {
 			if errors.Is(err, io.EOF) {
 				break
 			}
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				return "child_timeout"
+			}
 			return "drop_failed"
 		}
 	}
 	switch got := string(buf[:n]); got {
 	case "":
 		return ""
-	case "drop_failed", "root_refused", "child_caps", "child_fds", "exec_not_found", "exec_failed", "bad_argv":
+	case "drop_failed", "drop_denied", "root_refused", "child_caps", "child_fds", "exec_not_found", "exec_failed", "bad_argv":
 		return got
 	default:
 		return "drop_failed"

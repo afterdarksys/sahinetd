@@ -38,6 +38,11 @@ import (
 const (
 	daemonID = 65532
 	childID  = 70001
+	// childID2 is a second service's uid, listed like childID.
+	childID2 = 70002
+	// unlistedID is in the config's setuid_to and setgid_to but not in
+	// the stand-in id filter: the filter refuses it (drop_denied).
+	unlistedID = 70003
 	// threeCaps is net_bind_service (10), setuid (7) and setgid (6).
 	threeCaps = "00000000000004c0"
 	zeroCaps  = "0000000000000000"
@@ -131,12 +136,18 @@ func runProbe(args []string) {
 }
 
 // runPrivDaemon is the daemon under test: it leaves one descriptor open
-// without close-on-exec, as a careless parent might, then runs cfg.
-func runPrivDaemon(cfg string) {
+// without close-on-exec, as a careless parent might, then runs cfg. With
+// mode "norestore" the stand-in id filter leaves the daemon's own uid out
+// of the uid calls, so the kill thread cannot switch its euid back.
+func runPrivDaemon(cfg string, mode ...string) {
 	if _, err := syscall.Dup(2); err != nil {
 		os.Exit(4)
 	}
-	if err := installIDFilter([]uint32{daemonID, childID}, []uint32{daemonID, childID}); err != nil {
+	uids := []uint32{daemonID, childID, childID2}
+	if len(mode) == 1 && mode[0] == "norestore" {
+		uids = []uint32{childID, childID2}
+	}
+	if err := installIDFilter(uids, []uint32{daemonID, childID, childID2}); err != nil {
 		fmt.Fprintln(os.Stderr, "id filter", err)
 		os.Exit(6)
 	}
@@ -222,6 +233,8 @@ type privFixture struct {
 	pid                           int
 	cmd                           *exec.Cmd
 	nonce                         int
+	// mode is passed to runPrivDaemon.
+	mode string
 }
 
 func needPriv(t *testing.T) string {
@@ -322,8 +335,9 @@ func newPrivFixture(t *testing.T, runMode os.FileMode) *privFixture {
 	fx.cfg = filepath.Join(etc, "sinetd.toml")
 	body := fmt.Sprintf("version = \"sinetd/1\"\n\n[daemon]\nsource = \"fleet\"\nhost_id = \"host-1\"\ncontrol_pub_file = %q\n"+
 		"grant_socket = %q\nnonce_file = %q\npid_file = %q\nmetrics = %q\ncert_dir = %q\nupstream_root = %q\n"+
-		"run_as = \"%d:%d\"\nsetuid_to = [%d]\nsetgid_to = [%d]\n",
-		pubPath, fx.sock, nonces, fx.probe.pid, "unix:"+fx.probe.metrics, etc, run, daemonID, daemonID, childID, childID)
+		"run_as = \"%d:%d\"\nsetuid_to = [%d, %d, %d]\nsetgid_to = [%d, %d, %d]\n",
+		pubPath, fx.sock, nonces, fx.probe.pid, "unix:"+fx.probe.metrics, etc, run, daemonID, daemonID,
+		childID, childID2, unlistedID, childID, childID2, unlistedID)
 	writeMode(t, fx.cfg, []byte(body), 0o644)
 	return fx
 }
@@ -340,7 +354,7 @@ func (fx *privFixture) start(t *testing.T, setpriv, caps string) {
 	defer logf.Close()
 	cmd := exec.Command(setpriv, "--reuid="+strconv.Itoa(daemonID), "--regid="+strconv.Itoa(daemonID), "--clear-groups",
 		"--inh-caps="+plus, "--ambient-caps="+plus, "--bounding-set=-all,"+plus, "--no-new-privs",
-		fx.bin, "privdaemon", fx.cfg)
+		fx.bin, "privdaemon", fx.cfg, fx.mode)
 	cmd.Stdout, cmd.Stderr = logf, logf
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -490,8 +504,8 @@ func privilegeModel(t *testing.T, setpriv string, runMode os.FileMode) {
 		{childID, daemonID, "drop_required"},
 		{0, childID, "root_refused"},
 		{childID, 0, "root_refused"},
-		{childID + 1, childID, "id_unlisted"},
-		{childID, childID + 1, "id_unlisted"},
+		{unlistedID + 1, childID, "id_unlisted"},
+		{childID, unlistedID + 1, "id_unlisted"},
 	} {
 		if res := fx.grant(t, fx.row(tc.uid, tc.gid)); res.OK || res.Error != tc.want || res.Listeners != 0 {
 			t.Errorf("row %d:%d: %+v, want %s", tc.uid, tc.gid, res, tc.want)
@@ -620,41 +634,51 @@ func childRun(t *testing.T, cred *syscall.Credential, args ...string) (string, e
 	return string(b), cmd.Wait()
 }
 
-// The helper refuses before it execs: ids that are not the ones it was
-// told, uid or gid 0, and a malformed argv; a missing program is
-// exec_not_found; a good call execs and leaves the status pipe empty.
+// The helper refuses before it execs: uid or gid 0, a malformed argv, an
+// unknown groups mode, and in "keep" mode (the lab) ids that are not the
+// ones it was told; a missing program is exec_not_found; a good call execs
+// and leaves the status pipe empty. In "none" mode it takes the ids
+// itself: as root it clears leftover groups and succeeds, and without
+// CAP_SETGID it is drop_denied.
 func TestChildHelperRefuses(t *testing.T) {
-	uid, gid, groups := os.Geteuid(), os.Getegid(), "keep"
-	var cred *syscall.Credential
-	if uid == 0 {
-		uid, gid, groups = 65534, 65534, "none"
-		cred = &syscall.Credential{Uid: 65534, Gid: 65534, Groups: []uint32{}}
-	}
-	u, g := strconv.Itoa(uid), strconv.Itoa(gid)
-	for _, tc := range []struct {
+	type tc struct {
 		args []string
 		want string
-	}{
-		{[]string{strconv.Itoa(uid + 1), g, groups, "--", "/bin/true"}, "drop_failed"},
-		{[]string{u, strconv.Itoa(gid + 1), groups, "--", "/bin/true"}, "drop_failed"},
-		{[]string{"0", g, groups, "--", "/bin/true"}, "root_refused"},
-		{[]string{u, "0", groups, "--", "/bin/true"}, "root_refused"},
-		{[]string{u, g, groups, "/bin/true"}, "bad_argv"},
-		{[]string{u, g, "some", "--", "/bin/true"}, "drop_failed"},
-		{[]string{u, g, groups, "--", "/nonexistent/x"}, "exec_not_found"},
-		{[]string{u, g, groups, "--", "/bin/true"}, ""},
-	} {
-		got, err := childRun(t, cred, tc.args...)
-		if got != tc.want || (tc.want == "") != (err == nil) {
-			t.Errorf("%v: status %q err %v, want %q", tc.args, got, err, tc.want)
+	}
+	common := func(u, g, mode string) []tc {
+		return []tc{
+			{[]string{"0", g, mode, "--", "/bin/true"}, "root_refused"},
+			{[]string{u, "0", mode, "--", "/bin/true"}, "root_refused"},
+			{[]string{u, g, mode, "/bin/true"}, "bad_argv"},
+			{[]string{u, g, "some", "--", "/bin/true"}, "drop_failed"},
+			{[]string{u, g, mode, "--", "/nonexistent/x"}, "exec_not_found"},
+			{[]string{u, g, mode, "--", "/bin/true"}, ""},
+		}
+	}
+	var cases []tc
+	if os.Geteuid() == 0 {
+		cases = append(common("65534", "65534", "none"),
+			// keep: root is not 65534.
+			tc{[]string{"65534", "65534", "keep", "--", "/bin/true"}, "drop_failed"})
+	} else {
+		uid, gid := os.Geteuid(), os.Getegid()
+		u, g := strconv.Itoa(uid), strconv.Itoa(gid)
+		cases = append(common(u, g, "keep"),
+			tc{[]string{strconv.Itoa(uid + 1), g, "keep", "--", "/bin/true"}, "drop_failed"},
+			tc{[]string{u, strconv.Itoa(gid + 1), "keep", "--", "/bin/true"}, "drop_failed"},
+			tc{[]string{u, g, "none", "--", "/bin/true"}, "drop_denied"})
+	}
+	for _, c := range cases {
+		got, err := childRun(t, nil, c.args...)
+		if got != c.want || (c.want == "") != (err == nil) {
+			t.Errorf("%v: status %q err %v, want %q", c.args, got, err, c.want)
 		}
 	}
 	if os.Geteuid() == 0 {
-		// Groups left over from a credential without setgroups: "none"
-		// refuses them.
-		keep := &syscall.Credential{Uid: 65534, Gid: 65534, Groups: []uint32{65533}}
-		if got, _ := childRun(t, keep, u, g, "none", "--", "/bin/true"); got != "drop_failed" {
-			t.Errorf("supplementary group: %q", got)
+		// Groups the helper started with are cleared in "none" mode.
+		keep := &syscall.Credential{Uid: 0, Gid: 0, Groups: []uint32{65533}}
+		if got, err := childRun(t, keep, "65534", "65534", "none", "--", "/bin/true"); got != "" || err != nil {
+			t.Errorf("supplementary group: %q %v", got, err)
 		}
 	}
 }

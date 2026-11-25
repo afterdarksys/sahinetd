@@ -7,6 +7,3 @@ package serve
 func killAs(pid, uid int) error {
 	return signalGroup(pid)
 }
-
-// redumpable: no uid changes in the daemon's memory elsewhere.
-func redumpable() error { return nil }

@@ -498,6 +498,47 @@ Run against a scratch clone of sahinit `fix/landlock-make-sock` at `28a1a51` (th
 - An idle `/usr/bin/sleep 30` child (stderr `log`) is ended after 1.007 s (exit 137) by the euid switch under the real filter. No uid 70001 process is left, and the daemon still holds `0x4c0` with Seccomp 2.
 - The old `feat/unit-caps` loader refuses the new unit (`unknown_field`), so the unit needs the `socket_paths` branch.
 
+## Recheck 2 of batch P
+
+The second review of `6c26abe` reproduced one denial of service across services and found a race in the kill path and a weak test; the owner also asked for a command that creates the state directories. Each item below is one commit, with its tests and the mutations that fail them. Mutations ran on rsync copies (session scratchpad `sinetd-priv-mut3`), each in a fresh privileged `golang:1.26` container started with `--init`; kernel 7.0.12-linuxkit, Go 1.26.11.
+
+### Q1 (medium-high, reproduced): one stopped child stopped every spawn
+
+The forked child did setgroups, setgid and setuid (os/exec `Credential`) before it exec'd the helper. Go forks with `CLONE_VM|CLONE_VFORK`, so between that setuid and the exec the child was the service's uid while the daemon's spawning thread waited in vfork holding `syscall.ForkLock`. A compromised child looping `kill(-1, SIGSTOP)` while connecting to its own service stopped such a child; the spawn never returned and every later spawn, for every service and uid, blocked on the lock (reproduced by the reviewer under setpriv and under sahinit; SIGCONT restored service).
+
+Fix (`serve/cred_linux.go`, `serve/child_linux.go`):
+- The helper is forked with no `Credential`. Until its exec the forked child is the daemon's uid, which no service process can signal.
+- The helper takes the ids itself (`setIDs`): `setgroups(0)`, `setresgid(g, g, g)`, `setresuid(u, u, u)`, through Go's `syscall` calls, which run on every thread (`AllThreadsSyscall` without cgo, glibc's setxid broadcast with it): if the first thread fails nothing changed, and a thread that disagrees ends the process. The supervisor's filter allows exactly these ids, as it did for os/exec. EPERM is `drop_denied`, any other error `drop_failed`.
+- Then, unchanged: on the locked thread, real, effective, saved and filesystem ids and the empty group list are checked (`drop_failed`), keepcaps, ambient, inheritable, permitted and effective are cleared (a change between two non-zero uids keeps them, so the drop still matters), `no_new_privs` set, all of it checked again (`child_caps`), fds from 3 marked close-on-exec, and the service exec'd from that thread. The exec ends every other thread, so the service gets exactly the checked thread's state.
+- The uid change clears the parent-death signal os/exec set; the helper sets it again and ends if its parent already died. This keeps a root daemon's children dying with it, as before.
+- Before its id change the helper reads only its argv (written by the daemon) and the fixed `SIN_*` environment, which it passes on without parsing; nothing attacker-controlled. `/proc/self/exe` is unchanged.
+- After its id change a process of the service's uid can stop or kill the helper. That holds only the one connection: `childStatus` gives up after 5 s (`child_timeout`, new) and the daemon kills it through the euid switch (SIGKILL ends a stopped process). It cannot trace or open the helper: the id change makes it non-dumpable until its exec (measured: `/proc/<helper>/fd` is root's).
+- The daemon's EPERM-at-Start mapping is gone (Start no longer changes ids); `drop_denied` comes from the helper and `childStatus` passes it on.
+- **Dumpable after a spawn.** With the ids changing in the helper's own memory, a spawn no longer clears the daemon's dumpable flag. Verified: with the `redumpable` call after each spawn removed, `TestPrivilegeModel` (two spawns, no kill, then `/proc/<pid>/exe` read as 65532 with the caps) passes; with `Credential` put back it fails on exactly that read. The call is removed; the kill path still restores the flag (Q2).
+- Measured on the way: `/proc/<pid>` itself always shows the task's euid; the dumpable flag shows on the files beneath it (`fd`, `mem`, `oom_score_adj`), which become root's.
+
+Tests (Linux, root, caps fixture; the fixture now lists 70001 and 70002 in the stand-in filter and 70001 to 70003 in `setuid_to`/`setgid_to`):
+- `TestPrivilegeStopAllStallsNothing` (the reviewer's vfork probe): a 70001 process loops `kill(-1, SIGSTOP)` for 8 s while the test connects to its own service every 5 ms; a second service of uid 70002 answers in the middle of the attack and after it, and within the status deadline plus 3 s no 70001 process is left. It typically catches 40 helpers stopped after their id change (the service's whole `instances`).
+- `TestPrivilegeStalledHelperReclaimed`: a helper that runs the real `setIDs` and then stops itself (a test hook keyed on the service name): every one of its threads (at least two) shows Uid and Gid 70001 four times and no groups, its `/proc/<pid>/fd` is root's, another service still spawns, and the connection is ended after 5 s with `child_timeout`, the helper gone, no `kill_failed`, the daemon intact.
+- `TestPrivilegeUnlistedIDDropDenied`: an id in `setuid_to` but not in the filter is `drop_denied`, nothing runs as it.
+- `TestRootDaemonDeathEndsChild`: a root daemon killed with SIGKILL takes its 70001 child with it.
+- `TestPrivilegeModel`, `TestPrivilegeDropDenied`, `TestChildOfRootDaemon` unchanged and passing; `TestChildHelperRefuses` now runs the helper with no credential (as root it takes 65534 itself and clears leftover groups; as a user, "none" mode is `drop_denied`).
+- Run with `CGO_ENABLED=1` (the glibc path) and `CGO_ENABLED=0` (`AllThreadsSyscall`): both pass.
+
+| Mutation | Result |
+| --- | --- |
+| `Credential` back in the forked child | killed (`TestPrivilegeStopAllStallsNothing`: b answers neither during nor after; `TestPrivilegeModel`: not dumpable after spawns) |
+| no `setIDs` | killed (`TestPrivilegeModel`, `TestChildOfRootDaemon`, `TestChildHelperRefuses`) |
+| `setresuid` on the calling thread only (raw syscall) | killed (`TestPrivilegeStalledHelperReclaimed`: five threads still 65532); `TestPrivilegeModel` passes, as the exec keeps only the checked thread |
+| uid before gid | killed (`TestChildOfRootDaemon`, `TestChildHelperRefuses`: root loses `CAP_SETGID` at the uid change) |
+| no `setgroups(0)` | killed (`TestChildHelperRefuses`, `TestChildOfRootDaemon`) |
+| EPERM not `drop_denied` / `childStatus` drops `drop_denied` | killed (`TestPrivilegeDropDenied`, `TestPrivilegeUnlistedIDDropDenied`) |
+| no `child_timeout` | killed (`TestPrivilegeStalledHelperReclaimed`) |
+| no kill after a failed status | killed (`TestPrivilegeStalledHelperReclaimed`: the connection is never ended) |
+| no parent-death signal after the uid change | killed (`TestRootDaemonDeathEndsChild`) |
+
+Not done: the capability drop stays on the exec thread only (`capset` is per thread, and with cgo there is no all-threads form); the other threads keep the daemon's caps for the few microseconds until the exec ends them, under the service's uid, non-dumpable.
+
 ## Integration points (raised before the review)
 
 1. **Caps under sahinit.** This is the decision above, and it is folded into batch P.

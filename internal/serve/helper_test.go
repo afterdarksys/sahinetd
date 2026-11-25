@@ -15,9 +15,13 @@ import (
 var helperBin string
 
 func TestMain(m *testing.M) {
+	stallHook(os.Args[1:])
 	ChildMain(os.Args[1:])
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "stopall":
+			runStopAll(os.Args[2])
+			os.Exit(0)
 		case "echo", "accept", "udp", "hold", "block", "stderrspam", "udpall":
 			runHelper(os.Args[1])
 			os.Exit(0)
@@ -28,7 +32,7 @@ func TestMain(m *testing.M) {
 			runProbe(os.Args[2:])
 			os.Exit(0)
 		case "privdaemon":
-			runPrivDaemon(os.Args[2])
+			runPrivDaemon(os.Args[2], os.Args[3:]...)
 			os.Exit(0)
 		}
 	}
