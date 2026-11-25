@@ -13,7 +13,7 @@ sinetd reload [--config path] [--pid path]
 sinetd debug  --service name --peer ip [--config path]
 ```
 
-`check` exits 0 and prints nothing when the file is usable. It exits 1 on overlap, a missing binary, a bad certificate, or an allow list that does not parse. `run` refuses the same input. `reload` sends SIGHUP to the pid in `--pid`, or to `pid_file` from the config. A bad generation keeps the running one. `debug` prints `accept` or `deny` for one peer against the file's allow list and does not bind.
+`check` exits 0 and prints nothing when the file is usable. It exits 1 on overlap, a missing binary, a bad certificate, or an allow list that does not parse. `run` refuses the same input. `reload` sends SIGHUP to the pid in `--pid`, or to `pid_file` from the config. A bad generation keeps the running one. The pid file must be a regular file, not a symlink, and not group- or other-writable. A non-root caller needs it owned by root or itself. Root accepts the file the daemon wrote as its own uid, but then the process must run as the file's owner (`pid_owner`). On Linux the process must run the same executable as `sinetd reload` (`pid_mismatch`), which root can check only with `CAP_SYS_PTRACE` (a host root has it; a default container does not), and the signal goes through a pidfd, so a reused pid is never signalled. `debug` prints `accept` or `deny` for one peer against the file's allow list and does not bind.
 
 Exit 1 is a failed check or run. Exit 2 is usage.
 

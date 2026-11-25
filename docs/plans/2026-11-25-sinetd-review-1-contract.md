@@ -143,7 +143,7 @@ Where: `cmd/sinetd/main.go:182-192`, `serve/serve.go:662-671`.
 
 Fix:
 - **WritePID** writes a temp file with `O_CREAT|O_EXCL|O_NOFOLLOW` 0644, then renames it into place.
-- **reload** reads the pid file with `ReadTrusted`: `O_NOFOLLOW`, a regular file owned by root or the effective uid, not group- or other-writable. On Linux, `/proc/<pid>/exe` must be the same file as `/proc/self/exe` (`os.SameFile`), otherwise `pid_mismatch`. So reload must run from the same installed binary as the daemon.
+- **reload** reads the pid file with `ReadTrusted`: `O_NOFOLLOW`, a regular file owned by root or the effective uid, not group- or other-writable. On Linux, `/proc/<pid>/exe` must be the same file as `/proc/self/exe` (`os.SameFile`), otherwise `pid_mismatch`. So reload must run from the same installed binary as the daemon. The recheck changed this for root (R1 below).
 
 Tests: a symlinked pid file is refused, and a pid that is not sinetd is refused (Linux).
 
@@ -186,6 +186,26 @@ Test: rows with uid 0 and with gid 0 are refused.
 | a public bind needs an allow list (table rule) | |
 | the `../` check in `underRoot` | |
 | `RequireAndVerifyClientCert` | `tls.go:36` |
+
+## Recheck of batch A
+
+A second read of this branch at `c2c2014` found four problems and eight checks no test would miss (the surviving mutations N3c, N3d, N3e, N6, N6b, N6c, N7c, N8b). Each fix below has a regression test, and each listed mutation now fails a test.
+
+### R1 (medium, regression): root cannot run `sinetd reload`
+
+The daemon writes its pid file as 65532, and `ReadTrusted` wants the owner to be root or the caller, so root got `config_perm`.
+
+Fix (`config.ReadOwned`, `cmd/sinetd/pid_*.go`):
+- The pid file is still opened with `O_NOFOLLOW`, must be regular, and must not be group- or other-writable.
+- A non-root caller keeps the old rule: owner root or the caller.
+- Root accepts any owner, and `ReadOwned` returns it. Every uid of the process (real, effective, saved, fs, from `/proc/<pid>/status`) must then be that owner, or `pid_owner`. A root-owned pid file naming a 65532 process is `pid_owner` too. So the file's owner vouches only for its own process, which it could signal anyway.
+- On Linux the pid is opened with `pidfd_open` first, then the owner and same-program checks run against `/proc/<pid>`, then the signal goes through `pidfd_send_signal`. A pid that exits and is reused after `pidfd_open` gets `ESRCH`, not a signal. A kernel without pidfds is `pidfd_unsupported`.
+- **Decision:** root reading another uid's `/proc/<pid>/exe` needs `CAP_SYS_PTRACE`. Root on a host has it. A default Docker container drops it, and there reload fails closed with `pid_mismatch`. No ptrace-free check of the executable exists, so this is documented, not worked around.
+- macOS reads the process's real and effective uid with `sysctl kern.proc.pid`. It has no pidfd and no same-program check, so a pid reused between the check and `kill` is not detected there; the owner check bounds it to the owner's own processes. Other systems refuse a root caller a pid file it does not own.
+
+Tests (`cmd/sinetd/pid_test.go`):
+- `TestRootReloadsDaemonAs65532` (Linux root): a copy of the test binary runs as 65532 and writes its pid file. 65534 gets `config_perm`. Root gets `pid_owner` once the file is owned by 65534, and again by root, and `config_perm` when it is mode 0664; the daemon is still running after each. Root then reloads it, and so does 65532. Without `CAP_SYS_PTRACE` the test checks that root gets `pid_mismatch` and skips the success path.
+- `TestReloadRefusesUntrustedPIDFile` (all systems): the pid names a live helper that exits on SIGHUP. A symlink must be `config_symlink` and modes 0664, 0646 and 0666 must be `config_perm`, with the helper still running. A plain `os.ReadFile` would signal it (N8b).
 
 ## Integration points (raised before the review)
 

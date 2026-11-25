@@ -1,7 +1,18 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 package main
 
-// samePrograms cannot read another process's executable here; the pid
-// file's owner and mode checks are the only guard.
-func samePrograms(int) error { return nil }
+import (
+	"errors"
+	"os"
+	"syscall"
+)
+
+// hangUp sends SIGHUP to pid. Here the owner of another process cannot be
+// read, so a root caller is refused a pid file it does not own (pid_owner).
+func hangUp(pid int, owner uint32) error {
+	if os.Geteuid() == 0 && owner != 0 {
+		return errors.New("pid_owner")
+	}
+	return syscall.Kill(pid, syscall.SIGHUP)
+}

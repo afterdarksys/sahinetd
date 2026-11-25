@@ -11,7 +11,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/afterdarksys/sinetd/internal/config"
 	"github.com/afterdarksys/sinetd/internal/policy"
@@ -180,11 +179,14 @@ func decide(f *config.File, name, peer string) (string, error) {
 }
 
 // signalPID sends SIGHUP to the pid in path. The file must be a regular
-// file, not a symlink, owned by root or the effective uid and not group- or
-// other-writable, and on Linux the pid must be running this sinetd binary
-// (pid_mismatch), so a planted pid file cannot aim the signal elsewhere.
+// file, not a symlink, and not group- or other-writable. A non-root caller
+// needs it owned by root or itself. Root accepts any owner, but then the
+// process must run as that owner (pid_owner), so the file's owner vouches
+// only for its own process. On Linux the pid must also be running this
+// sinetd binary (pid_mismatch), and the signal goes through a pidfd opened
+// before those checks, so a reused pid is never signalled.
 func signalPID(path string) error {
-	b, err := config.ReadTrusted(path, 64)
+	b, owner, err := config.ReadOwned(path, 64)
 	if err != nil {
 		return err
 	}
@@ -192,10 +194,7 @@ func signalPID(path string) error {
 	if err != nil || pid <= 1 {
 		return errors.New("bad_config")
 	}
-	if err := samePrograms(pid); err != nil {
-		return err
-	}
-	return syscall.Kill(pid, syscall.SIGHUP)
+	return hangUp(pid, owner)
 }
 
 func writePID(path string, pid int) error {
