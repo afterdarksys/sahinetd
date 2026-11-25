@@ -687,6 +687,22 @@ Tests: `TestStateAhead` (mark ahead, nonce ahead: state returned, nonces replay 
 | first warm write drops ahead nonces | killed (`TestSeqAheadNonceStaysCold`) |
 | first warm write writes mark 0 | killed (`TestSeqClockStepBackKeepsMark`) |
 
+### S2 (info): the table parser accepted non-canonical numbers
+
+`parseID` parsed `uid=00` as 0 and `uid=01000` as 1000, though `Parse` is documented to accept exactly what `Canonical` emits. No bypass (uid 0 is still `root_refused`), but two spellings of the same rows hash differently, so a renewal spelled the other way rebinds instead of extending, and the control plane's syntactic `uid=0` pre-check is sidestepped by `uid=00`. The same looseness was in every other number: `strconv.Atoi` took `+` signs and leading zeros for `n`, `port`, `instances`, `argv` and `allow`, and `digits`+`Atoi` took leading zeros in `cps` and `idle`. Whitespace was already refused (`Atoi` and `digits` reject it), `wait`/`tls` are exact `0`/`1`, and the seq line was already strict.
+
+Fix: one `number` helper, used by every numeric field: ASCII digits, no sign, no leading zero except `0` itself, at most 10 digits. Codes are unchanged per field (`bad_id`, `bad_port`, `bad_instances`, `bad_cps`, `bad_idle`, `bad_argv`, `bad_table` for `n` and `allow`). `uid=0` still parses and is refused later as `root_refused`. With this, `Canonical(Parse(text)) == text` for every accepted table. The shared vectors are unchanged and still verify (`listen-vector.json`, `listen-vector-v1.json` byte-identical to systemapi.io `controlplane/testdata`).
+
+Left as is, recorded: allow entries (`net.ParseCIDR`) and argv are verbatim strings, so they round-trip, but `10.0.0.0/08`, `10.0.0.1/8` and `0::1/128` are accepted spellings of networks that also have another spelling. They hash differently (a renewal spelled the other way rebinds); there is no security effect. Requiring the `IPNet.String()` form would refuse tables the control plane signs today as the API user spelled them, so it is a control-plane change first (normalize, then the daemon can require it).
+
+Tests: `TestParseCanonicalNumbers` (24 loose spellings across every numeric field refused with their code; `uid=0`, `allow=0`, `n=0` accepted; `Canonical(Parse(text)) == text`). The reviewer's probe on the fix: `uid=01000` and `uid=00` are `bad_id`, `uid=0` and `uid=1000` parse.
+
+| Mutation (rsync copy) | Result |
+| --- | --- |
+| `number` accepts leading zeros | killed (`TestParseCanonicalNumbers`) |
+| `number` refuses `0` itself | killed (`TestParseCanonicalNumbers`, `TestIDBounds`, `TestSystemAPIListenVector`) |
+| old parsing back for uid/gid, port, instances, cps, idle, argv, header counts (each separately) | killed (`TestParseCanonicalNumbers`) |
+
 ## Integration points (raised before the review)
 
 1. **Caps under sahinit.** This is the decision above, and it is folded into batch P.

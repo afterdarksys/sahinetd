@@ -133,7 +133,8 @@ func dash(s string) string {
 }
 
 // Parse decodes a canonical table. The text must be exactly what Canonical
-// emits, including service order.
+// emits, including service order and the spelling of every number, so
+// Canonical(Parse(text)) == text.
 func Parse(text string) ([]Row, error) {
 	if len(text) > MaxFrame {
 		return nil, errors.New("oversized")
@@ -189,8 +190,8 @@ func parseHeaderCount(line, key string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n < 0 {
+	n, ok := number(v)
+	if !ok {
 		return 0, errors.New("bad_table")
 	}
 	return n, nil
@@ -214,8 +215,8 @@ func parseRow(lines []string) (Row, int, error) {
 		vals[i] = v
 	}
 	used := len(need)
-	argvN, err := strconv.Atoi(vals[17])
-	if err != nil || argvN < 0 || argvN > maxArgv {
+	argvN, ok := number(vals[17])
+	if !ok || argvN > maxArgv {
 		return Row{}, 0, errors.New("bad_argv")
 	}
 	if used+argvN > len(lines) {
@@ -244,8 +245,8 @@ func parseRow(lines []string) (Row, int, error) {
 	}
 	allow := append([]string(nil), lines[used:used+allowN]...)
 	used += allowN
-	port, err := strconv.Atoi(vals[3])
-	if err != nil {
+	port, ok := number(vals[3])
+	if !ok {
 		return Row{}, 0, errors.New("bad_port")
 	}
 	uid, err := parseID(vals[5])
@@ -260,8 +261,8 @@ func parseRow(lines []string) (Row, int, error) {
 	if err != nil {
 		return Row{}, 0, err
 	}
-	inst, err := strconv.Atoi(vals[8])
-	if err != nil || inst < 1 || inst > 4096 {
+	inst, ok := number(vals[8])
+	if !ok || inst < 1 || inst > 4096 {
 		return Row{}, 0, errors.New("bad_instances")
 	}
 	cpsN, pause, err := parseCPSField(vals[9])
@@ -310,11 +311,8 @@ func parseID(s string) (int, error) {
 	if s == "-" {
 		return -1, nil
 	}
-	if s == "" || len(s) > 10 || !digits(s) {
-		return 0, errors.New("bad_id")
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil || !ValidID(n) {
+	n, ok := number(s)
+	if !ok || !ValidID(n) {
 		return 0, errors.New("bad_id")
 	}
 	return n, nil
@@ -336,12 +334,12 @@ func parseCPSField(s string) (int, time.Duration, error) {
 		return 0, 0, nil
 	}
 	a, b, ok := strings.Cut(s, "/")
-	if !ok || !digits(a) || !digits(b) {
+	if !ok {
 		return 0, 0, errors.New("bad_cps")
 	}
-	n, err1 := strconv.Atoi(a)
-	p, err2 := strconv.Atoi(b)
-	if err1 != nil || err2 != nil || n < 1 || n > 1_000_000 || p < 1 || p > 86400 {
+	n, ok1 := number(a)
+	p, ok2 := number(b)
+	if !ok1 || !ok2 || n < 1 || n > 1_000_000 || p < 1 || p > 86400 {
 		return 0, 0, errors.New("bad_cps")
 	}
 	return n, time.Duration(p) * time.Second, nil
@@ -351,14 +349,23 @@ func parseIdleField(s string) (time.Duration, error) {
 	if s == "-" {
 		return 0, nil
 	}
-	if !digits(s) {
-		return 0, errors.New("bad_idle")
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil || n < 1 || n > 86400 {
+	n, ok := number(s)
+	if !ok || n < 1 || n > 86400 {
 		return 0, errors.New("bad_idle")
 	}
 	return time.Duration(n) * time.Second, nil
+}
+
+// number parses a decimal in the one spelling Canonical emits: ASCII
+// digits only (no sign, no space), no leading zero except "0" itself, at
+// most 10 digits. Two spellings of one value would hash differently, so a
+// renewal spelled the other way would rebind instead of extend.
+func number(s string) (int, bool) {
+	if !digits(s) || len(s) > 10 || len(s) > 1 && s[0] == '0' {
+		return 0, false
+	}
+	n, err := strconv.Atoi(s)
+	return n, err == nil
 }
 
 func digits(s string) bool {

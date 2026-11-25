@@ -35,7 +35,7 @@ The control public key is the base64 of the raw 32-byte Ed25519 key, read from t
 
 ## Table
 
-The payload is a canonical table, v1 or v2. A v1 table's header is `sinetd-listen-v1` and `n=<count>`. Rows are strictly sorted by name. A v2 table carries a signed sequence on line 2 and is otherwise exactly v1:
+The payload is a canonical table, v1 or v2. A v1 table's header is `sinetd-listen-v1` and `n=<count>`. Rows are strictly sorted by name. Every number (`n`, `port`, `uid`, `gid`, `instances`, both parts of `cps`, `idle`, `argv`, `allow`) is ASCII digits with no sign, space or leading zero (`0` itself where zero is allowed), and `wait` and `tls` are `0` or `1`: the table parses only in the spelling the canonical encoder emits, so `uid=00` and `uid=01000` are `bad_id`. Allow entries and argv are carried verbatim. A v2 table carries a signed sequence on line 2 and is otherwise exactly v1:
 
 ```text
 sinetd-listen-v2
