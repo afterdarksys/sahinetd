@@ -36,8 +36,14 @@ func writeMode(t *testing.T, path string, body []byte, mode os.FileMode) {
 	}
 }
 
+// localTOML is a lab file (lab_exec_as_daemon) around services; as root,
+// every exec service without a user gets user 65534 (the lab never runs a
+// child as root).
 func localTOML(services string) string {
-	return "version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\n\n" + services
+	if os.Geteuid() == 0 && !strings.Contains(services, "user = ") {
+		services = strings.ReplaceAll(services, "backend = \"exec\"\n", "backend = \"exec\"\nuser = \"65534\"\ngroup = \"65534\"\n")
+	}
+	return "version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\nlab_exec_as_daemon = true\n\n" + services
 }
 
 const gitSvc = `[[service]]

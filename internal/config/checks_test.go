@@ -76,8 +76,8 @@ func TestUnderRoot(t *testing.T) {
 func TestUnixWaitRefused(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "sinetd.toml")
-	head := "version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\n\n"
-	svc := "[[service]]\nname = \"u\"\nlisten = \"unix:" + filepath.Join(dir, "u.sock") + "\"\nbackend = \"exec\"\ncommand = [\"/bin/cat\"]\nwait = true\n"
+	head := "version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\nlab_exec_as_daemon = true\n\n"
+	svc := rootUser("[[service]]\nname = \"u\"\nlisten = \"unix:" + filepath.Join(dir, "u.sock") + "\"\nbackend = \"exec\"\ncommand = [\"/bin/cat\"]\nwait = true\n")
 	put(t, p, []byte(head+svc), 0o644)
 	if _, err := Load(p); tok(err) != "bad_listen" {
 		t.Fatalf("unix wait: %v", err)

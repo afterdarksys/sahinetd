@@ -3,7 +3,11 @@
 package serve
 
 import (
+	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"strconv"
 	"syscall"
 
 	"github.com/afterdarksys/sinetd/internal/config"
@@ -19,14 +23,40 @@ func procAttr(svc config.Service) (*syscall.SysProcAttr, error) {
 		if !lease.ValidID(svc.UID) || !lease.ValidID(svc.GID) {
 			return nil, errors.New("drop_failed")
 		}
+		// os/exec's child runs setgroups(0), setgid, then setuid, before it
+		// execs the helper. AmbientCaps stays empty, but that does not clear
+		// the daemon's ambient set: the helper does (child_linux.go).
 		attr.Credential = &syscall.Credential{
 			Uid:    uint32(svc.UID),
 			Gid:    uint32(svc.GID),
 			Groups: []uint32{},
 		}
-		// NoSetGroups stays false so setgroups(0) runs.
-		// no_new_privs is inherited from the sahinit unit. Go 1.27 has no
-		// SysProcAttr.NoNewPrivs and no child hook after setuid. Do not Prctl the parent.
 	}
 	return attr, nil
+}
+
+// childCmd is the command for one exec child: this binary as the helper,
+// dropped to the service's ids, which execs svc.Command after it has
+// dropped every capability. The returned file is the read end of the
+// helper's status pipe; the write end is cmd.ExtraFiles[0], which the
+// caller closes after Start. A child without a user (lab_exec_as_daemon)
+// keeps the daemon's ids and groups.
+func childCmd(ctx context.Context, svc config.Service) (*exec.Cmd, *os.File, error) {
+	attr, err := procAttr(svc)
+	if err != nil {
+		return nil, nil, err
+	}
+	uid, gid, groups := svc.UID, svc.GID, "none"
+	if svc.UID < 0 {
+		uid, gid, groups = os.Geteuid(), os.Getegid(), "keep"
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	cmd := exec.CommandContext(ctx, selfExe)
+	cmd.Args = append([]string{"sinetd", childArg, strconv.Itoa(uid), strconv.Itoa(gid), groups, "--"}, svc.Command...)
+	cmd.ExtraFiles = []*os.File{w}
+	cmd.SysProcAttr = attr
+	return cmd, r, nil
 }

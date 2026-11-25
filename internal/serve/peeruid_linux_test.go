@@ -44,6 +44,11 @@ func TestGrantSocketRefusesOtherUID(t *testing.T) {
 		t.Fatal(err)
 	}
 	start(t, f, nil)
+	// Open the state directory and the socket to everyone, so only the
+	// peer uid check in oneGrant can refuse.
+	if err := os.Chmod(filepath.Dir(sock), 0o711); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chmod(sock, 0o666); err != nil {
 		t.Fatal(err)
 	}

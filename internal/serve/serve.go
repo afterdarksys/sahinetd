@@ -276,6 +276,10 @@ func (s *Server) Start(ctx context.Context) error {
 		s.Close()
 		return err
 	}
+	if file.LabExecAsDaemon {
+		s.logger().Warn("lab", "decision", "lab_exec_as_daemon",
+			"note", "exec children without a user run as the daemon and can take it over; never in production")
+	}
 	if file.Source == "local" {
 		if err := s.applyServices(file.Active()); err != nil {
 			s.Close()
@@ -299,6 +303,10 @@ func (s *Server) Start(ctx context.Context) error {
 	if file.NonceFile == "" {
 		s.Close()
 		return errors.New("bad_path: nonce_file")
+	}
+	if err := checkStateDir(filepath.Dir(file.NonceFile)); err != nil {
+		s.Close()
+		return err
 	}
 	s.loadNonces(file.NonceFile)
 	s.mu.Lock()
@@ -335,6 +343,9 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 	if pidPath != "" {
+		if err := checkStateDir(filepath.Dir(pidPath)); err != nil {
+			return err
+		}
 		if err := WritePID(pidPath, os.Getpid()); err != nil {
 			return err
 		}
@@ -634,7 +645,7 @@ func (s *Server) applyGrantLocked(uid int, frame []byte) error {
 		s.grantLog(err)
 		return err
 	}
-	svcs, err := config.Materialize(rows, file.CertDir, file.UpstreamRoot)
+	svcs, err := config.Materialize(rows, file.CertDir, file.UpstreamRoot, file.ProcessPolicy())
 	if err != nil {
 		s.grantLog(err)
 		return err
@@ -884,9 +895,17 @@ func (s *Server) applyContext(ctx context.Context, svcs []config.Service) error 
 	}
 	s.mu.Unlock()
 
+	s.mu.Lock()
+	policy := s.File.ProcessPolicy()
+	s.mu.Unlock()
 	desired := make(map[string]config.Service, len(svcs))
 	for i := range svcs {
 		svc := copySvc(svcs[i])
+		// The file and the signed table were checked already; this
+		// covers a service built any other way, as the running process.
+		if err := config.DropRule(svc, policy); err != nil {
+			return err
+		}
 		desired[listenKey(svc)] = svc
 	}
 
@@ -1229,6 +1248,9 @@ func (s *Server) openMetrics(f *config.File) error {
 	reason := "no_lease"
 	if source == "local" {
 		reason = "source_local"
+		if f.LabExecAsDaemon {
+			reason = "lab_exec_as_daemon"
+		}
 	} else {
 		source = "fleet"
 	}
@@ -1242,6 +1264,9 @@ func (s *Server) openMetrics(f *config.File) error {
 	var ln net.Listener
 	var err error
 	if f.MetricsNet == "unix" {
+		if err := checkStateDir(filepath.Dir(f.MetricsAddr)); err != nil {
+			return err
+		}
 		ln, err = listenUnix(s.ctx, f.MetricsAddr, "metrics_addr")
 	} else {
 		ln, err = listenTCP(s.ctx, f.MetricsAddr)

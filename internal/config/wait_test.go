@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -97,9 +98,13 @@ func TestWaitAllowBothSources(t *testing.T) {
 		if _, err := Load(p); tok(err) != loopWant {
 			t.Errorf("file, 127.0.0.1 wait, allow %s: %v, want %q", allow, err, loopWant)
 		}
-		row := lease.Row{Name: "w", Proto: "tcp", Bind: "public", Port: 7, Backend: "exec", UID: -1, GID: -1, Instances: 1,
+		row := lease.Row{Name: "w", Proto: "tcp", Bind: "public", Port: 7, Backend: "exec", UID: 70001, GID: 70001, Instances: 1,
 			Stderr: "socket", ProxyProtocol: "off", Command: []string{"/bin/cat"}, Wait: true, Allow: []string{strings.Trim(allow, `"`)}}
-		if _, err := Materialize([]lease.Row{row}, dir, dir); tok(err) != want {
+		rowWant := want
+		if want == "" && runtime.GOOS != "linux" {
+			rowWant = "drop_unsupported"
+		}
+		if _, err := Materialize([]lease.Row{row}, dir, dir, testPolicy); tok(err) != rowWant {
 			t.Errorf("signed row, public wait, allow %s: %v, want %q", allow, err, want)
 		}
 	}

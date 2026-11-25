@@ -201,9 +201,9 @@ func TestUDPDefaultTimeout(t *testing.T) {
 func TestReloadRefusesOtherRunAs(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sinetd.toml")
-	svc := fmt.Sprintf("[[service]]\nname = \"echo\"\nlisten = \"tcp/127.0.0.1:0\"\nbackend = \"exec\"\ncommand = [%q, \"echo\"]\nallow = [\"127.0.0.0/8\"]\n", helperBin)
+	svc := fmt.Sprintf("[[service]]\nname = \"echo\"\nlisten = \"tcp/127.0.0.1:0\"\nbackend = \"exec\"\ncommand = [%q, \"echo\"]\nallow = [\"127.0.0.0/8\"]\n%s", helperBin, childUser())
 	body := func(uid int) []byte {
-		return []byte(fmt.Sprintf("version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\nrun_as = \"%d:%d\"\n\n%s", uid, os.Getegid(), svc))
+		return []byte(fmt.Sprintf("version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\n%srun_as = \"%d:%d\"\n\n%s", labLine, uid, os.Getegid(), svc))
 	}
 	writeMode(t, path, body(os.Geteuid()), 0o644)
 	f, err := config.Load(path)

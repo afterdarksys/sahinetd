@@ -14,6 +14,7 @@ import (
 var helperBin string
 
 func TestMain(m *testing.M) {
+	ChildMain(os.Args[1:])
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "echo", "accept", "udp", "hold", "block":
@@ -21,6 +22,12 @@ func TestMain(m *testing.M) {
 			os.Exit(0)
 		case "peerdial":
 			peerDial(os.Args[2])
+			os.Exit(0)
+		case "probe":
+			runProbe(os.Args[2:])
+			os.Exit(0)
+		case "privdaemon":
+			runPrivDaemon(os.Args[2])
 			os.Exit(0)
 		}
 	}
@@ -201,6 +208,56 @@ func copyFile(src, dst string) error {
 		return inErr
 	}
 	return outErr
+}
+
+// labLine turns on lab_exec_as_daemon in a test file's [daemon] table.
+const labLine = "lab_exec_as_daemon = true\n"
+
+// testChildIDs is the uid and gid a test's exec children run as: the test
+// process itself (the lab), or 65534 when the tests run as root, since the
+// lab never runs a child as root (root_refused).
+func testChildIDs() (int, int) {
+	if os.Geteuid() == 0 {
+		return 65534, 65534
+	}
+	return -1, -1
+}
+
+// childUser is the service lines for testChildIDs.
+func childUser() string {
+	if uid, gid := testChildIDs(); uid >= 0 {
+		return fmt.Sprintf("user = \"%d\"\ngroup = \"%d\"\n", uid, gid)
+	}
+	return ""
+}
+
+// echoUpstream is a TCP echo server on loopback for proxy services. Each
+// connection gets back what it sent, then the server half-closes it.
+func echoUpstream(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				if _, err := io.Copy(c, c); err != nil {
+					return
+				}
+				if cw, ok := c.(interface{ CloseWrite() error }); ok {
+					cw.CloseWrite()
+				}
+			}()
+		}
+	}()
+	return ln.Addr().String()
 }
 
 // warmNonces writes an empty nonce state file in dir, so a fleet server

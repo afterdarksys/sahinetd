@@ -41,6 +41,7 @@ func loopback() []net.IPNet {
 }
 
 func echoSvc(addr, mode string) config.Service {
+	uid, gid := testChildIDs()
 	return config.Service{
 		Name:          "echo",
 		Proto:         "tcp",
@@ -53,17 +54,20 @@ func echoSvc(addr, mode string) config.Service {
 		Instances:     40,
 		Stderr:        "socket",
 		ProxyProtocol: "off",
-		UID:           -1,
-		GID:           -1,
+		UID:           uid,
+		GID:           gid,
 	}
 }
 
+// localFile is a lab file: its exec children run as the test process, or
+// as testChildIDs when the tests run as root.
 func localFile(svcs ...config.Service) *config.File {
 	return &config.File{
-		Source:       "local",
-		UpstreamRoot: "/tmp",
-		CertDir:      "/tmp",
-		Services:     svcs,
+		Source:          "local",
+		UpstreamRoot:    "/tmp",
+		CertDir:         "/tmp",
+		LabExecAsDaemon: true,
+		Services:        svcs,
 	}
 }
 
@@ -147,20 +151,23 @@ func writeMode(t *testing.T, path string, body []byte, mode os.FileMode) {
 	}
 }
 
+// shortSock is a socket path in a fresh private directory under /tmp, short
+// enough for sun_path, which a state directory check accepts.
 func shortSock(t *testing.T, kind string) string {
 	t.Helper()
-	p := fmt.Sprintf("/tmp/sinetd-%s-%d-%d.sock", kind, os.Getpid(), time.Now().UnixNano())
-	if len(p) > 100 {
-		t.Fatal(p)
-	}
-	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+	dir, err := os.MkdirTemp("/tmp", "sinetd-")
+	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("remove %s: %v", p, err)
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("remove %s: %v", dir, err)
 		}
 	})
+	p := filepath.Join(dir, kind+".sock")
+	if len(p) > 100 {
+		t.Fatal(p)
+	}
 	return p
 }
 
@@ -202,12 +209,18 @@ func TestTCPEcho(t *testing.T) {
 		t.Fatalf("echo %q", got)
 	}
 	text := s.MetricsText()
-	if !strings.Contains(text, `sinetd_degraded{source="local",reason="source_local"} 1`) {
+	if !strings.Contains(text, `sinetd_degraded{source="local",reason="lab_exec_as_daemon"} 1`) {
 		t.Fatal(text)
+	}
+	// Without the lab the reason is source_local.
+	plain := localFile()
+	plain.LabExecAsDaemon = false
+	if p := start(t, plain, nil).MetricsText(); !strings.Contains(p, `sinetd_degraded{source="local",reason="source_local"} 1`) {
+		t.Fatal(p)
 	}
 	s.Sweep()
 	text = s.MetricsText()
-	if !strings.Contains(text, `sinetd_degraded{source="local",reason="source_local"} 1`) {
+	if !strings.Contains(text, `sinetd_degraded{source="local",reason="lab_exec_as_daemon"} 1`) {
 		t.Fatal(text)
 	}
 }
@@ -467,7 +480,7 @@ func TestCPS(t *testing.T) {
 func TestReloadKeepsSocket(t *testing.T) {
 	dir := filepath.Clean(t.TempDir())
 	path := filepath.Join(dir, "sinetd.toml")
-	body := fmt.Sprintf("version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\n\n[[service]]\nname = \"echo\"\nlisten = \"tcp/127.0.0.1:0\"\nbackend = \"exec\"\ncommand = [%q, \"echo\"]\nallow = [\"127.0.0.0/8\"]\ninstances = 40\n", helperBin)
+	body := fmt.Sprintf("version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\n%s\n[[service]]\nname = \"echo\"\nlisten = \"tcp/127.0.0.1:0\"\nbackend = \"exec\"\ncommand = [%q, \"echo\"]\nallow = [\"127.0.0.0/8\"]\ninstances = 40\n%s", labLine, helperBin, childUser())
 	writeMode(t, path, []byte(body), 0o644)
 	f, err := config.Load(path)
 	if err != nil {
@@ -481,7 +494,7 @@ func TestReloadKeepsSocket(t *testing.T) {
 	if got := dialExchange(t, "tcp", addr.String(), "hi"); got != "hi" {
 		t.Fatalf("echo %q", got)
 	}
-	next := fmt.Sprintf("version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\n\n[[service]]\nname = \"echo\"\nlisten = \"tcp/127.0.0.1:0\"\nbackend = \"exec\"\ncommand = [%q, \"block\"]\nallow = [\"127.0.0.0/8\"]\ninstances = 1\n", helperBin)
+	next := fmt.Sprintf("version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\n%s\n[[service]]\nname = \"echo\"\nlisten = \"tcp/127.0.0.1:0\"\nbackend = \"exec\"\ncommand = [%q, \"block\"]\nallow = [\"127.0.0.0/8\"]\ninstances = 1\n%s", labLine, helperBin, childUser())
 	writeMode(t, path, []byte(next), 0o644)
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
@@ -671,6 +684,9 @@ func TestFleetGrant(t *testing.T) {
 	}
 }
 
+// fleetTable is a signed table with one service "echo" on port: a proxy to
+// an echo upstream, since an exec row needs a uid other than the daemon's
+// and only Linux root can drop to one.
 func fleetTable(t *testing.T, port int) string {
 	t.Helper()
 	row := lease.Row{
@@ -678,13 +694,13 @@ func fleetTable(t *testing.T, port int) string {
 		Proto:         "tcp",
 		Bind:          "loopback",
 		Port:          port,
-		Backend:       "exec",
+		Backend:       "proxy",
 		UID:           -1,
 		GID:           -1,
 		Instances:     4,
 		Stderr:        "socket",
 		ProxyProtocol: "off",
-		Command:       []string{helperBin, "echo"},
+		Upstream:      echoUpstream(t),
 		Allow:         []string{"127.0.0.0/8"},
 	}
 	text, err := lease.Canonical([]lease.Row{row})

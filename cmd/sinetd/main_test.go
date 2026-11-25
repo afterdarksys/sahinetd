@@ -35,8 +35,14 @@ func writeConfig(t *testing.T, body string) string {
 	return path
 }
 
+// localGit is a lab file with one exec service. As root, where the lab
+// never runs a child as root, the service runs as 65534.
 func localGit() string {
-	return "version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\n\n[[service]]\nname = \"git\"\nlisten = \"tcp/127.0.0.1:9418\"\nbackend = \"exec\"\ncommand = [\"/bin/cat\"]\nallow = [\"127.0.0.0/8\"]\n"
+	user := ""
+	if os.Geteuid() == 0 {
+		user = "user = \"65534\"\ngroup = \"65534\"\n"
+	}
+	return "version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\nlab_exec_as_daemon = true\n\n[[service]]\nname = \"git\"\nlisten = \"tcp/127.0.0.1:9418\"\nbackend = \"exec\"\ncommand = [\"/bin/cat\"]\nallow = [\"127.0.0.0/8\"]\n" + user
 }
 
 func TestCheckDefaultMissing(t *testing.T) {

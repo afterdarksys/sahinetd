@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -20,7 +21,9 @@ import (
 // datagrams are the child's; the gate covers only the peeked peer. TCP wait
 // hands the listener to the child, so the parent cannot see later accepts.
 // An empty allow list never spawns. A requested uid that cannot be dropped
-// does not exec.
+// does not exec, and on Linux every child passes through the helper
+// (child_linux.go), which drops every capability before the service runs;
+// a helper that reports a failure on its status pipe ran nothing.
 
 func (s *Server) serveWaitExec(ctx context.Context, sl *slot) {
 	for {
@@ -185,14 +188,13 @@ func (s *Server) runChild(ctx context.Context, svc config.Service, stdin *os.Fil
 		}
 		return errors.New("bad_argv")
 	}
-	attr, err := procAttr(svc)
+	cmd, status, err := childCmd(ctx, svc)
 	if err != nil {
 		if e := closeErr(stdin); e != nil {
 			return e
 		}
 		return err
 	}
-	cmd := exec.CommandContext(ctx, svc.Command[0], svc.Command[1:]...)
 	cmd.Env = []string{
 		"SIN_SERVICE=" + svc.Name,
 		"SIN_PROTO=" + svc.Proto,
@@ -206,7 +208,6 @@ func (s *Server) runChild(ctx context.Context, svc config.Service, stdin *os.Fil
 	} else {
 		cmd.Stderr = stdin
 	}
-	cmd.SysProcAttr = attr
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
@@ -217,11 +218,25 @@ func (s *Server) runChild(ctx context.Context, svc config.Service, stdin *os.Fil
 	if stdin != nil {
 		unix.CloseOnExec(int(stdin.Fd()))
 	}
-	if err := cmd.Start(); err != nil {
+	startErr := cmd.Start()
+	for _, f := range cmd.ExtraFiles {
+		if e := closeErr(f); e != nil && startErr == nil {
+			s.logCode(svc.Name, e)
+		}
+	}
+	if startErr != nil {
+		if e := closeErr(status); e != nil {
+			s.logCode(svc.Name, e)
+		}
 		if e := closeErr(stdin); e != nil {
 			return e
 		}
-		if svc.UID >= 0 {
+		// EPERM from setgroups, setgid or setuid: the daemon lacks the
+		// capability, or the supervisor's id filter refused the id.
+		if errors.Is(startErr, syscall.EPERM) {
+			return errors.New("drop_denied")
+		}
+		if svc.UID >= 0 || status != nil {
 			return errors.New("drop_failed")
 		}
 		return errors.New("exec_not_found")
@@ -240,6 +255,19 @@ func (s *Server) runChild(ctx context.Context, svc config.Service, stdin *os.Fil
 		}
 	}
 	s.addKid(pid)
+	if status != nil {
+		if code := childStatus(status); code != "" {
+			if e := killGroup(pid); e != nil {
+				s.logCode(svc.Name, e)
+			}
+			wErr := cmd.Wait()
+			s.removeKid(pid)
+			if wErr != nil && !isExitErr(wErr) {
+				s.logCode(svc.Name, wErr)
+			}
+			return errors.New(code)
+		}
+	}
 	if ctx.Err() != nil {
 		if e := killGroup(pid); e != nil {
 			wErr := cmd.Wait()
@@ -268,6 +296,37 @@ func (s *Server) runChild(ctx context.Context, svc config.Service, stdin *os.Fil
 		return nil
 	}
 	return waitErr
+}
+
+// childStatus reads the helper's status pipe to its end and closes it. An
+// empty read means the service was exec'd. A code the helper wrote, a read
+// error or no answer within 5 seconds is a failure; only known codes are
+// passed on.
+func childStatus(r *os.File) string {
+	defer r.Close()
+	if err := r.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return "drop_failed"
+	}
+	var buf [64]byte
+	n := 0
+	for n < len(buf) {
+		m, err := r.Read(buf[n:])
+		n += m
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return "drop_failed"
+		}
+	}
+	switch got := string(buf[:n]); got {
+	case "":
+		return ""
+	case "drop_failed", "root_refused", "child_caps", "child_fds", "exec_not_found", "exec_failed", "bad_argv":
+		return got
+	default:
+		return "drop_failed"
+	}
 }
 
 func (s *Server) execTLS(ctx context.Context, v view, client net.Conn, peer, local string) error {

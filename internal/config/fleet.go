@@ -16,12 +16,17 @@ import (
 // Threats: a signed row is still not a program. Materialize resolves only
 // loopback or the host primary address, refuses an upstream that is not
 // local, checks cert hashes against the files it reads, and on non-Linux
-// refuses a uid. A hash mismatch or a missing binary fails the grant and
+// refuses a uid. An exec row must name ids other than the daemon's and
+// root's, and inside setuid_to and setgid_to when those are set (DropRule:
+// a row's uid "-" is drop_required). A hash mismatch or a missing binary fails the grant and
 // leaves the running generation alone. Names cannot contain a slash.
 
 // Materialize turns signed rows into services. certDir holds name.crt,
 // name.key, and name.client.crt. upstreamRoot bounds socket upstreams.
-func Materialize(rows []lease.Row, certDir, upstreamRoot string) ([]Service, error) {
+// policy is the daemon's drop policy; Lab is ignored, since a signed table
+// is never the lab.
+func Materialize(rows []lease.Row, certDir, upstreamRoot string, policy DropPolicy) ([]Service, error) {
+	policy.Lab = false
 	if len(rows) > maxServices {
 		return nil, errors.New("too_many_services")
 	}
@@ -35,6 +40,9 @@ func Materialize(rows []lease.Row, certDir, upstreamRoot string) ([]Service, err
 	for i := range rows {
 		svc, err := materializeOne(rows[i], certDir, upstreamRoot)
 		if err != nil {
+			return nil, err
+		}
+		if err := DropRule(svc, policy); err != nil {
 			return nil, err
 		}
 		if _, ok := seenName[svc.Name]; ok {

@@ -34,16 +34,21 @@ version = "sinetd/1"
 
 [daemon]
 source = "local"
+run_as = "65532:65532"
 
 [[service]]
 name = "git"
 listen = "tcp/127.0.0.1:9418"
 backend = "exec"
 command = ["/usr/bin/git", "daemon", "--inetd", "--base-path=/srv/git"]
+user = "70001"
+group = "70001"
 allow = ["127.0.0.0/8"]
 ```
 
-The `user` field is Linux-only. On other kernels a requested uid is `drop_unsupported` and the child is not started. An empty user runs as the daemon uid.
+Every exec service names a `user` other than the daemon's (see [Privilege model](#privilege-model)). `user` and `group` are names or decimal ids; a decimal `user` needs a `group`, and needs no user database, which the shipped unit's sandbox cannot read. The `user` field is Linux-only. On other kernels a requested uid is `drop_unsupported` and the child is not started.
+
+`[daemon] lab_exec_as_daemon = true` is for a developer machine only: macOS, or Linux without root or caps. It lets an exec service without a user run as the daemon itself. It is refused in fleet mode (`lab_fleet`) and for a daemon running as root (`root_refused`), it is logged at warn level at start, and the listeners are degraded with reason `lab_exec_as_daemon`. A child that runs as the daemon can take the daemon over: never set it in production.
 
 Production exec paths have to live under `/usr`. The sahinit unit's Landlock read set is `/etc/sinetd` and `/usr`, so a child inherits that and cannot execute `/bin/cat`. `/bin/cat` is a lab example only when the sandbox is not applied.
 
@@ -53,7 +58,7 @@ Production exec paths have to live under `/usr`. The sahinit unit's Landlock rea
 
 Grants arrive as one frame on the grant socket. See `docs/listen-lease.md`. A lease lives at most 300 seconds. The same table hash only extends the deadline. A lapsed lease closes the listeners and the process stays up. The next valid lease opens them. `source = "local"` is how the host keeps serving through that window.
 
-Consumed lease nonces are kept in `[daemon] nonce_file` (default `/run/sinetd/nonces`) with their lease's expiry, written by temp file, fsync and rename before the lease takes effect, so a lease cannot be replayed after a restart. A daemon that starts without a readable, well-formed file is cold: it refuses a lease that expires within 300 seconds of its start (`lease_state_cold`), since an earlier instance may have taken it, and accepts one that expires later, so a fresh 300-second lease applies about a second after start and a 30-second lease waits about 270 seconds. `/run` is cleared at boot, so this happens after every reboot. A nonce that cannot be written refuses its lease (`lease_state`). `nonce_file` must live on a filesystem where no directory is world-writable: a local user who can fill that filesystem makes every grant fail with `lease_state` and the listeners lapse. Temp files a crash left beside it (`.nonces-*`) are removed at start. Changing `nonce_file` needs a restart. The path moves when the privilege model (batch P) settles where daemon state lives.
+Consumed lease nonces are kept in `[daemon] nonce_file` (default `/run/sinetd/nonces`, in the daemon's state directory) with their lease's expiry, written by temp file, fsync and rename before the lease takes effect, so a lease cannot be replayed after a restart. A daemon that starts without a readable, well-formed file is cold: it refuses a lease that expires within 300 seconds of its start (`lease_state_cold`), since an earlier instance may have taken it, and accepts one that expires later, so a fresh 300-second lease applies about a second after start and a 30-second lease waits about 270 seconds. `/run` is cleared at boot, so this happens after every reboot. A nonce that cannot be written refuses its lease (`lease_state`). `nonce_file` must live on a filesystem where no directory is world-writable: a local user who can fill that filesystem makes every grant fail with `lease_state` and the listeners lapse. Temp files a crash left beside it (`.nonces-*`) are removed at start. Changing `nonce_file` needs a restart.
 
 SystemAPI listen delivery is opt-in. Its agent forwards signed grants and reads apply receipts containing the daemon instance, table generation/hash, expiry and listener count. See `docs/listen-lease.md` and the companion SystemAPI `docs/sah-listen.md`.
 
@@ -93,9 +98,47 @@ UDP `wait` peeks one datagram, applies the allow list to that peer, and then han
 
 TCP `wait` hands the listening socket to the child. The parent cannot see later accepts, so no allow list can apply to them: a TCP `wait` service is refused (`wait_allow`) unless its allow list already admits every peer that can reach the socket. Only nets of the bind address's family count: a non-loopback bind needs `0.0.0.0/0` for an IPv4 address (or `::ffff:0.0.0.0/96`, the same net) or `::/0` for an IPv6 one, and a loopback bind needs a net holding the bind address, for `127.0.0.1` all of `127.0.0.0/8`. With `tls = true` the parent accepts, gates and unwraps each connection itself, so a TLS `wait` service keeps its allow list and is not refused. Unix sockets cannot use `wait`, because the parent must accept to read the peer uid.
 
+## Privilege model
+
+Under sahinit the daemon runs as `65532:65532` with exactly `net_bind_service`, `setuid` and `setgid`. sahinit grants them as ambient capabilities, cuts the bounding set to them, sets `no_new_privs`, and installs its id filter: the daemon may switch only to its own ids or to the unit's `sandbox.setuid_to` and `setgid_to`, never to 0, and `setgroups` may only clear the list.
+
+An exec child never runs as the daemon and never holds a capability:
+- os/exec clears the groups, then sets the service's gid and uid. The kernel keeps every capability across a change between two non-zero uids, so the child would still hold all three.
+- The child therefore first runs the sinetd binary itself as a helper (`/proc/self/exe`). On one thread the helper checks that its real, effective, saved and filesystem uid and gid are the service's and its group list is empty. It then clears keepcaps, the ambient, inheritable, permitted and effective sets, sets `no_new_privs`, checks all of that again, marks every fd above 2 close-on-exec, and execs the service from that thread.
+- The service starts with CapInh, CapPrm, CapEff and CapAmb 0, NoNewPrivs 1, the supervisor's id filter, and fds 0 to 2 only. CapBnd stays the daemon's (the three caps): cutting it needs `CAP_SETPCAP`. With every other set empty and `no_new_privs`, no exec regains a capability from it.
+- A helper failure runs nothing and is logged with a code: `drop_failed` (wrong ids), `child_caps`, `child_fds`, `exec_not_found`, `exec_failed`. `drop_denied` is a `setgroups`, `setgid` or `setuid` refused with EPERM: the daemon lacks the capability, or the id is not in the unit's lists.
+
+Identity rules, at `check`, load, start, reload and lease apply, never per connection:
+- `drop_required`: an exec service with no user, or whose uid or gid is the daemon's. A signed row with uid `-` is one. The daemon's ids are `run_as` for `check`, and the running process for `run` and for leases.
+- `root_refused`: uid or gid 0, for any service, local or signed.
+- A proxy service has no child, so it needs no user.
+- `[daemon] setuid_to = [...]` and `setgid_to = [...]` (1 to 64 ids each, not 0, `bad_ids` otherwise) mirror the unit's lists. When set, an exec service outside them is `id_unlisted`, so a signed table that the supervisor would refuse fails at apply, with that code in the receipt, instead of `drop_denied` at every connection. When not set, a mismatch shows only as `drop_denied`.
+
+Operators must list their service ids in the unit: `units/sinetd.json` lists 70001 to 70004 as an example range. Mirror the same lists in `[daemon]`.
+
+State a child must not touch lives in the daemon's state directory, `/run/sinetd`:
+
+| Path | Owner | Mode |
+| --- | --- | --- |
+| `/run/sinetd` | `65532:65532` | `0700`, or `0711` when an upstream socket lives beneath it |
+| `grant.sock`, `metrics.sock` | `65532` | `0600` |
+| `nonces` | `65532` | `0600` |
+| `sinetd.pid` (when `pid_file` points there) | `65532` | `0644` |
+| `/etc/sinetd` | `root:root` | `0755`, keys as above |
+
+At start sinetd checks the directory of `grant_socket` and `nonce_file` (fleet), of `pid_file`, and of a Unix metrics socket (`state_dir` otherwise). The directory must be owned by the daemon, a real directory, and not group- or other-writable. Every parent up to `/` must be owned by root or the daemon and not group- or other-writable, unless it is sticky as `/tmp` is. A missing directory is created mode `0700`. A child has another uid, a gid that is not the daemon's and no groups, so it cannot connect to, rename or replace the grant socket, write the nonce or pid file, read a key, or signal the daemon.
+
+What remains:
+- A child can do anything its own uid can: its own files, the network, any Unix socket that trusts its uid, and signals to its uid's processes.
+- Services sharing a uid share fate: one compromised child can signal every other child of that uid, and ptrace it where Yama allows.
+- A child inherits the daemon's Landlock domain. It can read `/etc/sinetd` except the keys, and `/usr`. sinetd does not narrow the domain further.
+- Each connection execs the helper once more: a few milliseconds.
+
 ## Init
 
-The steady-state supervisor is sahinit. `units/sinetd.json` runs `/usr/local/sbin/sinetd` as uid 65532, with `net_bind_service`, `no_new_privs`, read-only `/etc/sinetd` and `/usr`, and read-write `/run/sinetd`. sahinit's `ctl reload` runs only a sash unit's `reload` entry, so it cannot reload this exec unit: reload sinetd with `sinetd reload` (SIGHUP). sahinit has no socket activation. sinetd binds its own sockets. The agent pushes listen grants to sinetd's socket.
+The steady-state supervisor is sahinit. `units/sinetd.json` runs `/usr/local/sbin/sinetd` as uid 65532, with `net_bind_service`, `setuid` and `setgid` (and the `setuid_to`/`setgid_to` lists), `no_new_privs`, read-only `/etc/sinetd` and `/usr`, and read-write `/run/sinetd`.
+
+Known gap (sahinit `feat/unit-caps`): its Landlock `read_write_paths` grant does not include creating sockets. Under the shipped unit, sinetd cannot bind `grant.sock` or a Unix metrics socket, so fleet mode fails at start with `grant_path`. Local mode with TCP services and a TCP metrics address works. This needs a sahinit change. sahinit's `ctl reload` runs only a sash unit's `reload` entry, so it cannot reload this exec unit: reload sinetd with `sinetd reload` (SIGHUP). sahinit has no socket activation. sinetd binds its own sockets. The agent pushes listen grants to sinetd's socket.
 
 Logs are one structured line per decision on stderr: service, peer, local, decision, backend, and for exec the exit status and duration. Payloads, keys, and tokens are not logged. Metrics, when configured, listen on loopback TCP or a mode 0600 Unix socket and speak Prometheus text. The metrics server answers one request per connection, at most 64 at once, and gives each 1 second to send its request and 1 to take the answer; a connection over the cap waits its turn instead of being closed. The mode 0600 Unix socket is the production setting: on loopback TCP any local user can hold the slots and delay a scrape, by about a second for every 64 connections queued ahead of it.
 

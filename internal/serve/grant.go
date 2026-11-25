@@ -12,7 +12,9 @@ import (
 	"github.com/afterdarksys/sinetd/internal/lease"
 )
 
-// Threats: the grant socket is mode 0600. The peer uid is checked before the
+// Threats: the grant socket is mode 0600, in a state directory no exec
+// child can write (checkStateDir), and no child runs as the daemon's uid
+// (DropRule), so a child can neither connect nor replace it. The peer uid is checked before the
 // frame is read. A peer that cannot be identified, or whose uid is not the
 // daemon uid, is refused. Root may deliver grants on behalf of the agent. Responses
 // contain only a result code and generation metadata; the frame is not logged.
@@ -21,8 +23,8 @@ func (s *Server) openGrant(path string) error {
 	if path == "" {
 		return errors.New("grant_path")
 	}
-	if err := os.MkdirAll(dirOf(path), 0o755); err != nil {
-		return errors.New("grant_path")
+	if err := checkStateDir(dirOf(path)); err != nil {
+		return err
 	}
 	ln, err := listenUnix(s.ctx, path, "grant_path")
 	if err != nil {

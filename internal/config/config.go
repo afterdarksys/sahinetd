@@ -58,9 +58,16 @@ type File struct {
 	// RunAs is set when the file names run_as, the uid and gid the daemon
 	// runs as. check run as root reads private keys as that identity would,
 	// and run refuses to start as any other.
-	RunAs       bool
-	RunUID      int
-	RunGID      int
+	RunAs  bool
+	RunUID int
+	RunGID int
+	// LabExecAsDaemon lets a local exec service run as the daemon's own
+	// ids (lab_exec_as_daemon). It is refused in fleet mode.
+	LabExecAsDaemon bool
+	// SetuidTo and SetgidTo, when set, mirror the supervisor unit's
+	// sandbox.setuid_to and setgid_to: the only ids a child may run as.
+	SetuidTo    []int
+	SetgidTo    []int
 	MetricsNet  string
 	MetricsAddr string
 	Services    []Service
@@ -121,16 +128,19 @@ type rawDefaults struct {
 }
 
 type rawDaemon struct {
-	Source       string `toml:"source"`
-	HostID       string `toml:"host_id"`
-	ControlPub   string `toml:"control_pub_file"`
-	GrantSocket  string `toml:"grant_socket"`
-	UpstreamRoot string `toml:"upstream_root"`
-	CertDir      string `toml:"cert_dir"`
-	PIDFile      string `toml:"pid_file"`
-	RunAs        string `toml:"run_as"`
-	NonceFile    string `toml:"nonce_file"`
-	Metrics      string `toml:"metrics"`
+	Source       string  `toml:"source"`
+	HostID       string  `toml:"host_id"`
+	ControlPub   string  `toml:"control_pub_file"`
+	GrantSocket  string  `toml:"grant_socket"`
+	UpstreamRoot string  `toml:"upstream_root"`
+	CertDir      string  `toml:"cert_dir"`
+	PIDFile      string  `toml:"pid_file"`
+	RunAs        string  `toml:"run_as"`
+	NonceFile    string  `toml:"nonce_file"`
+	Metrics      string  `toml:"metrics"`
+	Lab          bool    `toml:"lab_exec_as_daemon"`
+	SetuidTo     []int64 `toml:"setuid_to"`
+	SetgidTo     []int64 `toml:"setgid_to"`
 }
 
 type rawService struct {
@@ -228,8 +238,8 @@ func parse(body []byte, path string) (*File, error) {
 		f.GrantSocket = "/run/sinetd/grant.sock"
 	}
 	if f.NonceFile == "" {
-		// Daemon state lives in /run/sinetd until batch P decides where a
-		// child cannot write; the default moves with it.
+		// The state directory /run/sinetd is the daemon's own, and no
+		// child runs as the daemon (batch P), so this default is final.
 		f.NonceFile = "/run/sinetd/nonces"
 	}
 	if err := absPath("upstream_root", f.UpstreamRoot); err != nil {
@@ -255,11 +265,21 @@ func parse(body []byte, path string) (*File, error) {
 		f.PIDFile = filepath.Clean(f.PIDFile)
 	}
 	if raw.Daemon.RunAs != "" {
-		uid, gid, err := parseRunAs(raw.Daemon.RunAs)
-		if err != nil {
-			return nil, err
+		uid, gid, rerr := parseRunAs(raw.Daemon.RunAs)
+		if rerr != nil {
+			return nil, rerr
 		}
 		f.RunAs, f.RunUID, f.RunGID = true, uid, gid
+	}
+	if raw.Daemon.Lab && src != "local" {
+		return nil, errors.New("lab_fleet")
+	}
+	f.LabExecAsDaemon = raw.Daemon.Lab
+	if f.SetuidTo, err = parseIDs(raw.Daemon.SetuidTo); err != nil {
+		return nil, err
+	}
+	if f.SetgidTo, err = parseIDs(raw.Daemon.SetgidTo); err != nil {
+		return nil, err
 	}
 	netw, addr, err := parseMetrics(raw.Daemon.Metrics)
 	if err != nil {
@@ -407,6 +427,9 @@ func buildService(rs rawService, def rawDefaults, f *File) (Service, error) {
 		return Service{}, err
 	}
 	svc.User, svc.Group, svc.UID, svc.GID = userName, groupName, uid, gid
+	if svc.UID == 0 || svc.GID == 0 {
+		return Service{}, errors.New("root_refused")
+	}
 	if runtime.GOOS != "linux" && svc.UID >= 0 {
 		return Service{}, errors.New("drop_unsupported")
 	}
@@ -457,6 +480,15 @@ func buildService(rs rawService, def rawDefaults, f *File) (Service, error) {
 		}
 	} else if svc.CertFile != "" || svc.KeyFile != "" || svc.ClientCAFile != "" {
 		return Service{}, errors.New("bad_cert")
+	}
+	// Last, so every other refusal keeps its code: the identity a child
+	// would run as, judged for the daemon's run_as (or this process). A
+	// fleet file's services never run, so only a local file is judged.
+	if f.Source == "local" {
+		duid, dgid := f.daemonID()
+		if err := DropRule(svc, f.Policy(int(duid), int(dgid))); err != nil {
+			return Service{}, err
+		}
 	}
 	return svc, nil
 }
@@ -772,11 +804,33 @@ func (f *File) CheckRunAs() error {
 	return nil
 }
 
+// resolveUser maps user and group to ids. A decimal user is a uid, read
+// without the user database, which the shipped unit's Landlock domain
+// cannot read; it then needs a group, decimal or a name.
 func resolveUser(name, group string) (int, int, error) {
 	if name == "" && group == "" {
 		return -1, -1, nil
 	}
 	if name == "" {
+		return -1, -1, errors.New("bad_user")
+	}
+	if uid, ok := decimalID(name); ok {
+		if group == "" {
+			return -1, -1, errors.New("bad_user")
+		}
+		gid, ok := decimalID(group)
+		if !ok {
+			g, err := user.LookupGroup(group)
+			if err != nil {
+				return -1, -1, errors.New("bad_user")
+			}
+			if gid, err = strconv.Atoi(g.Gid); err != nil || !lease.ValidID(gid) {
+				return -1, -1, errors.New("bad_user")
+			}
+		}
+		return uid, gid, nil
+	}
+	if !nameOKUser(name) {
 		return -1, -1, errors.New("bad_user")
 	}
 	u, err := user.Lookup(name)
@@ -792,6 +846,9 @@ func resolveUser(name, group string) (int, int, error) {
 		return -1, -1, errors.New("bad_user")
 	}
 	if group != "" {
+		if id, ok := decimalID(group); ok {
+			return uid, id, nil
+		}
 		g, err := user.LookupGroup(group)
 		if err != nil {
 			return -1, -1, errors.New("bad_user")
@@ -802,6 +859,36 @@ func resolveUser(name, group string) (int, int, error) {
 		}
 	}
 	return uid, gid, nil
+}
+
+// decimalID reads s as a decimal id when it is all digits. An id that does
+// not fit a Linux credential is reported as decimal but not ok, which
+// callers treat as bad_user.
+func decimalID(s string) (int, bool) {
+	if s == "" || len(s) > 10 {
+		return 0, false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || !lease.ValidID(n) {
+		return 0, false
+	}
+	return n, true
+}
+
+// nameOKUser refuses a user name that is all digits but not a valid id, so
+// it is never looked up as a name.
+func nameOKUser(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return true
+		}
+	}
+	return false
 }
 
 func parseCPS(s string) (int, time.Duration, error) {

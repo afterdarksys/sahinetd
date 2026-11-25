@@ -1,10 +1,12 @@
 package serve
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -271,6 +273,8 @@ func TestNonceStaleTempsOtherOwner(t *testing.T) {
 }
 
 // Recheck 3: the cleanup does not follow a symlinked state directory (T6).
+// Batch P: such a directory is now refused at start (state_dir), before the
+// cleanup runs, and the leftover stays.
 func TestNonceStaleTempsSymlinkedDir(t *testing.T) {
 	base := t.TempDir()
 	real := filepath.Join(base, "real")
@@ -285,7 +289,11 @@ func TestNonceStaleTempsSymlinkedDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	nf := nonceFixture(t, filepath.Join(link, "nonces"))
-	nf.start(t)
+	srv := &Server{File: nf.cfg, Log: slog.New(slog.DiscardHandler)}
+	t.Cleanup(srv.Close)
+	if err := srv.Start(context.Background()); code(err) != "state_dir" {
+		t.Fatalf("a symlinked state directory: %v", err)
+	}
 	if _, err := os.Lstat(leftover); err != nil {
 		t.Fatalf("the cleanup followed a symlinked directory: %v", err)
 	}

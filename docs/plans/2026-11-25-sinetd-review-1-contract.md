@@ -13,11 +13,11 @@ The usual loop applies: build as local commits, adversarial review, fix, verify 
 | Batch | Contents | State |
 | --- | --- | --- |
 | A | H2, M3, M4, L6 to L9, I10, the untested checks | built on this branch |
-| P | H1, the privilege model, with points 1 and 2 below | **waiting on Ryan's decision** |
+| P | H1, the privilege model, with points 1 and 2 below | built on `fix/privilege-model` (decision: option (a)); see "Batch P" |
 | B | M5 (signed order and restart replay), with point 3 | cross-repo: sinetd plus systemapi.io `feat/sinetd-listen` |
 | A, recheck | R1 to R4, the nonce hardening (H), the smaller notes | built on this branch |
 
-## Decision for Ryan (blocks batch P)
+## Decision for Ryan (decided: option (a), capabilities from the supervisor)
 
 H1 and point 1 are one decision: how sinetd gets its privileges under sahinit.
 
@@ -33,7 +33,7 @@ The options:
 
 Recommendation: **(a)**. It keeps sinetd a single unprivileged process with three named caps and no root phase. Whichever option is chosen, these hold:
 - **`drop_required`.** An exec service whose effective uid would equal the daemon's uid is refused at check and at apply.
-- **Paths a child cannot write.** The grant socket, the metrics socket and the pid file live where an exec child cannot write: a root-owned directory, or one owned by the daemon with no write for the child's uid. `/run/sinetd` stays `0750 root:sinetd` with files the daemon creates, and children never run as the daemon.
+- **Paths a child cannot write.** The grant socket, the metrics socket and the pid file live where an exec child cannot write: a root-owned directory, or one owned by the daemon with no write for the child's uid. `/run/sinetd` stays `0750 root:sinetd` with files the daemon creates, and children never run as the daemon. (As built, batch P: `/run/sinetd` is owned by the daemon, mode `0700` or `0711`: the daemon cannot create files in a root-owned `0750` directory.)
 - **Private keys.** TLS private keys are readable only by the daemon (L8).
 
 ## Findings and fixes
@@ -52,7 +52,7 @@ What a compromised child can reach today:
 - signals to the daemon (SIGKILL also clears the nonce cache);
 - the pid file and the upstream sockets.
 
-Fix, after the decision:
+Built: see "Batch P" below for what was built and how it departs from this plan. The plan was:
 - the privilege model above;
 - `drop_required`;
 - the grant, metrics and pid paths move out of the child's reach;
@@ -286,7 +286,7 @@ While cold, nonces are kept in memory only and the file is left missing or malfo
 
 Effect: a fresh 300 s lease applies about a second after start (at `now = start`, `Verify` allows at most `start + 300`, which is the floor); a 30 s lease waits about 270 s. The alternative, treating a missing file as empty, would reopen exactly the replay this closes whenever the file is lost, so it was not taken. No legitimate lease is judged a replay: a cold refusal is about timing, and a later-expiring lease applies.
 
-Not covered: a writer with the daemon's uid (an exec child, until batch P) can truncate the file and replay; deleting it only makes the daemon cold.
+Not covered: a writer with the daemon's uid can truncate the file and replay; deleting it only makes the daemon cold. Since batch P no exec child runs as the daemon's uid, and the state directory is checked at start (`state_dir`), so only the daemon itself or root can.
 
 **Filesystem exhaustion (second recheck, item 4).** Every grant writes the state, so a local user who can fill the filesystem holding `nonce_file` (for example through a world-writable directory on the same tmpfs) makes every grant fail with `lease_state`, and the listeners lapse. That fails closed but is new. Done now: the README and this contract require `nonce_file` on a filesystem with no world-writable directory, and `removeStaleTemps` deletes crash-left `.nonces-*` temp files at start: one directory, opened `O_NOFOLLOW`, at most 256 entries read, only regular files this uid owns, unlinked relative to the directory fd. Not done: preallocated A/B state files written in place, which would make a grant need no new blocks. That is a possible later hardening. Limits of the cleanup (third recheck): only the first 256 directory entries are scanned, so leftovers beyond them stay until a later start; a symlinked state directory, or a temp file another uid owns, is left alone; and a second instance starting while the first is still running can delete the first one's in-flight temp file, whose grant then fails closed (`lease_state`).
 
@@ -311,6 +311,106 @@ Recorded, not changed:
   - R1b (check only the first uid in `/proc/<pid>/status`): a test needs a sinetd process whose real, saved or fs uid differs from its effective uid, which the daemon never is; building one means a helper that half-drops its own uids, for a case the owner check already refuses through the effective uid.
   - R1c (signal with `kill` instead of the pidfd): the difference only shows when the pid exits and is reused between the checks and the signal, a race no test can reach on demand.
   - H3 and H4 (skip the file and directory fsync): the difference only shows after a power loss or kernel crash, not after a process exit, and `/run` is a tmpfs where fsync is a no-op.
+
+## Batch P: the privilege model (H1), as built
+
+Branch `fix/privilege-model`, from `fix/review-1` at `b42443d`. Ryan chose option (a): capabilities from the supervisor, and sinetd refuses any exec service that would run as the daemon's own uid. The supervisor side is sahinit `feat/unit-caps` (`docs/design/unit-caps-1.md`).
+
+### What the kernel does (verified)
+
+Experiment, 2026-11-25, privileged `golang:1.26` container, kernel 7.0.12-linuxkit, Go 1.26.11. A daemon was started as `65532:65532` by `setpriv` with `net_bind_service`, `setuid` and `setgid` in the inheritable and ambient sets, the bounding set cut to them, and `no_new_privs`, which is what sahinit gives it. Each child read its own `/proc/self/status`. Programs: session scratchpad `capexp/main.go`.
+
+| Case | Child (uid 1000) |
+| --- | --- |
+| os/exec with `Credential` (setgroups, setgid, setuid) and empty `AmbientCaps` | CapInh, CapPrm, CapEff, CapAmb, CapBnd all `0x4c0`; `setresuid(0,0,0)` succeeds (no id filter in this experiment) |
+| the same, the service binary carrying file caps `cap_setuid=ep` | CapPrm and CapEff `0x80`, CapAmb 0; `setresuid(0,0,0)` succeeds |
+| the daemon first clears its own ambient and inheritable sets (the approach sahinit's units.md suggests), plain binary | all 0 except CapBnd `0x4c0` |
+| the same, file-cap binary | CapPrm and CapEff `0x80`: under `no_new_privs` the kernel intersects the file's permitted set with the parent's, which still holds setuid |
+| through the helper below, plain or file-cap binary | all 0 except CapBnd `0x4c0`; `setresuid(0,0,0)` is EPERM |
+
+Consequences, matching capabilities(7): a change between two non-zero uids keeps every set; `AmbientCaps` empty only means Go raises nothing, it does not clear what the parent has; Go's fork child has no hook between setuid and exec. So clearing on the daemon alone is not enough, and the drop must happen in the child, after setuid and before the service's exec.
+
+### Decisions
+
+1. **Children hold no capabilities: a re-exec helper.** Every exec child on Linux is first the sinetd binary itself (`/proc/self/exe`, argv[1] `__sinetd_child`, `serve.ChildMain`, called first in `main`). os/exec does setgroups(0), setgid and setuid as before. The helper, on one locked thread: checks real, effective, saved and filesystem uid and gid against the service's and the group list empty (`drop_failed`), refuses 0 (`root_refused`), clears keepcaps and the ambient set, capsets permitted, effective and inheritable to 0, sets `no_new_privs`, checks every set again by capget and `PR_CAP_AMBIENT_IS_SET` for each capability up to the kernel's last (`child_caps`), marks every fd from 3 close-on-exec with `close_range` (fd by fd before Linux 5.11; `child_fds`), and execs the service from the same thread. A failure is written to fd 3, a pipe the daemon reads to end of file within 5 s; a successful exec closes it. Only known codes are passed on. The bounding set is left as the daemon's: cutting it needs `CAP_SETPCAP`, which the supervisor does not grant; with every other set empty and `no_new_privs`, no exec regains anything from it. The daemon keeps its own caps (binds low ports, drops the next child). Cost: one extra exec per connection (about 3.5 ms total per child under sahinit, measured).
+2. **`drop_required`.** `config.DropRule` refuses an exec service with no user, or whose uid **or gid** is the daemon's (`drop_required`), and uid or gid 0 for any service (`root_refused`). It runs at the end of `buildService` for a local file (for `run_as`, or the caller without it), in `Materialize` for every signed row (a row with uid `-` is `drop_required`; the lab never applies to a signed table), and again in `applyContext` for whatever is applied, as the running process. So it fires at `check`, load, start, reload and lease apply, never per connection. A fleet file's own service list never runs and is not judged. A local `user` of root is now `root_refused` too (before, only signed rows were).
+   - **Proxy services**: unaffected, they have no child; only `root_refused` applies to a proxy's (unused) user.
+   - **Lab opt-out: `[daemon] lab_exec_as_daemon = true`**, local only. Without it, macOS (where any user is `drop_unsupported`) and a non-root Linux developer could run no exec service at all, and neither could this repository's tests. It lets an exec service without a user, or with the daemon's ids, run as the daemon. It is `lab_fleet` in fleet mode, `root_refused` when the daemon would be root, logged at warn at every start, and the listeners are degraded with reason `lab_exec_as_daemon` instead of `source_local`. On Linux such a child still passes through the helper.
+3. **Target ids.** The supervisor's filter makes any id outside the unit's lists fail at setuid. Two things:
+   - `drop_denied`: `cmd.Start` returning EPERM (setgroups, setgid or setuid refused) is logged with this code, per connection. This is the fallback that always works.
+   - **Decision: an optional `[daemon] setuid_to` / `setgid_to` allow-list, mirroring the unit.** sinetd cannot read the unit file. When set (1 to 64 ids, unique, not 0 or the sentinel; `bad_ids`), an exec service outside it is `id_unlisted` at check, load and lease apply, so a signed table the supervisor would refuse is refused in its receipt instead of opening a listener whose every connection fails. It is optional because a wrong list only moves the failure: a list narrower than the unit refuses early, a wider one still ends in `drop_denied`. The README tells operators to set both.
+   - uid and gid 0 are refused everywhere: signed rows (`root_refused`, I10), local files (new), `DropRule` itself, and the helper.
+   - A decimal `user` (with a `group`) is now read without the user database: the shipped unit's Landlock domain cannot read `/etc/passwd`, so a local service with a name would fail `bad_user` under sahinit.
+4. **State a child cannot touch.** Layout: `/run/sinetd` owned `65532:65532`, mode 0700 (0711 if an upstream socket lives beneath it), holding `grant.sock` 0600, `metrics.sock` 0600, `nonces` 0600 and the pid file 0644, all written by the daemon. `checkStateDir` runs at start for the directory of `grant_socket` and `nonce_file` (fleet), `pid_file` (`Run`) and a Unix metrics socket, replacing the old `MkdirAll(0755)`: the directory must be a real directory owned by the daemon with no group or other write; every parent up to `/` must be owned by root or the daemon with no group or other write unless sticky; a missing one is created 0700 (`state_dir`). The `nonce_file` default `/run/sinetd/nonces` is now final: it sits in that directory, and `/run` being cleared at boot is already handled by the cold start. A symlinked state directory is now refused at start rather than merely not followed by the temp cleanup.
+   - **CLOEXEC audit.** Every fd the daemon holds is opened close-on-exec by Go (listeners, accepted conns, `File()` dups, pipes, the TLS socketpair since H2, the ready fd since L6). `TestDaemonFDsCloseOnExec` lists the test daemon's own `/proc/self/fd` with TCP, TLS, UDP and a Unix metrics socket open and requires FD_CLOEXEC on every fd above 2. The helper's `close_range` makes that a second line, not the only one.
+   - **Landlock for children: not added.** Landlock only allows listing what stays reachable, and sinetd does not know what a service needs; under the shipped unit the child already inherits the daemon's domain (read `/etc/sinetd`, `/usr`, read-write `/run/sinetd`), and the ids and modes above keep it out of `/run/sinetd` and the keys. Recorded under "remains".
+5. **Unit.** `units/sinetd.json`: caps `net_bind_service`, `setuid`, `setgid`, `setuid_to` and `setgid_to` `[70001, 70002, 70003, 70004]` (an example range; operators list their own), read-write `/run/sinetd` only (no `/` or `/proc`), uid and gid 65532, matching `run_as = "65532:65532"`.
+
+### Verified against the supervisor
+
+In a scratch clone of `sash-init-caps` at `76b9107` (the worktree untouched), in the privileged container:
+- `sahinit plan --dir` on a directory holding only the new `units/sinetd.json`: exit 0, `cgroup_trusted sinetd.json`, `sinetd`.
+- A scratch test calling sahinit's own `unit.Parse` and `sandbox.Launch` with that unit, the real `sinetd` binary from this branch at `/usr/local/sbin/sinetd`, `/run/sinetd` 0700 `65532:65532`, `ip_unprivileged_port_start` 1024, a local config with `run_as`, `setuid_to`/`setgid_to`, a pid file, keys in both layouts, and an exec probe (`/usr/local/libexec/sinetd-probe`, user and group 70001) on 127.0.0.1:900. Claim `no_new_privs,landlock_v5,caps,id_filter`; the daemon shows CapInh, CapPrm, CapEff, CapBnd and CapAmb `0x4c0`, NoNewPrivs 1, Seccomp 2. Two connections in a row; each child reports uid and gid 70001 (all four), no groups, permitted, effective, inheritable and ambient 0, bounding `0x4c0`, NoNewPrivs 1, Seccomp 2, inherited fds 0 to 2, and EACCES on writing the pid file, creating a file in `/run/sinetd`, reaching or renaming a socket there, reading either key, and `/proc/self/status`; EPERM on signalling the daemon, `setgroups([70001])`, and `setresuid` to a listed uid, to 65532 and to 0.
+- **Found: fleet mode cannot start under the shipped unit.** sahinit's `read_write_paths` grant (`accessWrite` in `internal/sandbox/sandbox_linux.go`) handles but never grants `LANDLOCK_ACCESS_FS_MAKE_SOCK`, so binding `/run/sinetd/grant.sock` (and a Unix metrics socket) is EACCES: start fails with `grant_path`. This is a sahinit change, not sinetd's; until then fleet under sahinit does not work, before or after this batch.
+
+### Tests
+
+Linux, root, `internal/serve/priv_linux_test.go`:
+- `TestPrivilegeModel` (for `/run` modes 0700 and 0711): the daemon, a copy of the test binary run through `setpriv` exactly as above, is checked to hold the three caps. Signed rows with uid `-`, uid 65532, gid 65532, uid 0, gid 0, and an id outside `setuid_to`/`setgid_to` come back `drop_required`, `root_refused` or `id_unlisted` in the receipt with no listener. A good row on a port below 1024 applies; two connections in a row each get a probe report: ids 70001, no groups, CapInh/CapPrm/CapEff/CapAmb 0, CapBnd `0x4c0`, NoNewPrivs 1, inherited fds exactly 0 to 2 though the daemon holds a deliberate non-close-on-exec dup, EACCES on renaming, removing or connecting to the grant socket, creating a file in the state directory, writing the pid or nonce file, reading the nonce file, connecting to the metrics socket and reading either key, EPERM on signal 0 and SIGTERM to the daemon (its parent) and on `setresuid` to 65532 and to 0. The daemon is alive and still holds its caps after.
+- `TestPrivilegeLowPortNeedsCap`: with `ip_unprivileged_port_start` put back to 1024 (Docker sets 0; every privilege test does this), a daemon with `setuid` and `setgid` but not `net_bind_service` cannot apply the low-port row, so the low port in `TestPrivilegeModel` really rests on the cap.
+- `TestPrivilegeDropDenied`: the daemon with `net_bind_service` only; the connection gets nothing and the log has `drop_denied`.
+- `TestChildOfRootDaemon`: a root daemon without `no_new_privs` (no supervisor) still gives the child NoNewPrivs 1, no caps, no groups, fds 0 to 2.
+- `TestChildHelperRefuses`: the helper run directly: wrong uid or gid, uid or gid 0, malformed argv, unknown groups mode, a leftover supplementary group, a missing program (`exec_not_found`), and a good call (empty status).
+- `TestRunChildReportsHelperCode`, `TestDaemonFDsCloseOnExec`.
+
+Portable: `TestDropRule` (every branch), `TestDropRuleAtLoad` (config with `run_as`: no user, daemon uid, daemon gid, uid 0, gid 0, root by name, decimal ids, the lists and their `bad_ids` rules, the lab, lab as root, a proxy), `TestLabRefusedInFleet`, `TestDropRuleAtMaterialize`, `TestCheckStateDir`, `TestStateDirAtEveryPath` (grant, nonce, metrics, pid), `TestDropRequiredAtApply` (a file built in code, a signed row, a signed row with the lab flag forced on).
+
+Existing tests now use `lab_exec_as_daemon` (and user 65534 when run as root), sockets in a private directory under `/tmp` instead of `/tmp` itself, and a proxy row for fleet tables (an exec row needs a uid only Linux root can drop to). The symlinked-nonce-directory test now expects `state_dir` at start.
+
+Mutations, each applied to a copy and run as root in the container (killed means a test failed):
+
+| Mutation | Result |
+| --- | --- |
+| helper: skip the whole drop and its check (only `no_new_privs`) | killed (`TestPrivilegeModel`: `setuid_root` ok) |
+| helper: skip capset | killed (the check refuses, `child_caps`, nothing runs) |
+| helper: skip `no_new_privs` | killed (`TestChildOfRootDaemon`) |
+| helper: skip `close_range` | killed (fds `0,1,2,3,4`) |
+| helper: skip the id check / the root check / the groups check | killed (`TestChildHelperRefuses`) |
+| daemon: ignore the helper's status | killed (`TestRunChildReportsHelperCode`) |
+| daemon: no `drop_denied` mapping | killed (`TestPrivilegeDropDenied`) |
+| daemon: exec the service directly, no helper | killed (`TestPrivilegeModel`: caps `0x4c0`, `setuid_daemon` ok) |
+| `DropRule`: no `drop_required`, no uid check, no gid check, no lab-root check, no `id_unlisted`, no root check | killed (`TestDropRule`) |
+| `DropRule` not called at load / in `Materialize` / in `applyContext` | killed (`TestDropRuleAtLoad`, `TestDropRuleAtMaterialize`, `TestDropRequiredAtApply`) |
+| `Materialize` honours the lab flag | killed |
+| no `lab_fleet` | killed |
+| `parseIDs`: no duplicate, zero or length check | killed |
+| grant socket chmod 0666 / nonce temp file 0644 | killed (`run_711`: `dial_grant`, `read_nonce` ok) |
+| `checkStateDir`: no leaf mode check, no leaf owner check, no parent check, no parent owner check, no sticky exception, follow a final symlink, create 0755 | killed (`TestCheckStateDir`) |
+| no state directory check at the grant socket, nonce file, pid file or metrics socket | killed (`TestStateDirAtEveryPath`) |
+
+Survived, accepted as equivalent:
+- **Skip the helper's re-check of the sets (`capsClear`).** Nothing reaches it with a set non-empty: the drop either succeeds or returns an error. The check is defence in depth.
+- **Skip `PR_CAP_AMBIENT_CLEAR_ALL`.** The kernel lowers an ambient capability as soon as it leaves the permitted or inheritable set, which the capset does.
+- **Skip the re-check of `no_new_privs`.** The prctl before it either sets the flag or fails.
+- **Drop the `root_refused` in `buildService`.** On Linux `DropRule` refuses the same ids; on macOS it is killed (`drop_unsupported` comes first otherwise).
+
+### What remains
+
+- A child can do anything its own uid can: its files, the network, Unix sockets that trust its uid, signals to its uid's processes.
+- Services sharing a uid share fate (signals, ptrace where Yama allows).
+- Children inherit the daemon's Landlock domain and read `/etc/sinetd` (not the keys) and `/usr`; no narrower domain.
+- CapBnd stays the daemon's three caps (needs `CAP_SETPCAP` to cut; harmless with the other sets empty and `no_new_privs`).
+- `unix:` exec services still admit only peers with the daemon's uid, which is now nobody but the daemon and root is not admitted: such services are effectively unreachable. Pre-existing; not changed.
+- `checkStateDir` resolves symlinks in the parent path and checks the resolved directories; a directory that only holds such a link (for example `/var` for `/var/run`) is not checked.
+- The helper needs `/proc` mounted for `/proc/self/exe` (verified to work inside sahinit's Landlock domain).
+- sahinit's missing `MAKE_SOCK` right (above) blocks fleet mode under the unit.
+- The setpriv emulation does not install the id filter; the scratch sahinit run does, but is not a committed test.
+
+### Departures from the brief
+
+- `setuid_to`/`setgid_to` in `[daemon]` are optional, not required.
+- The state directory check runs at start (`run`), not in `check`, which may run as root before the directory exists.
+- Tests no longer use `/tmp` itself as a state directory (now refused), and fleet table fixtures are proxy rows.
 
 ## Integration points (raised before the review)
 

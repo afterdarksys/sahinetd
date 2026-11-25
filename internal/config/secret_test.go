@@ -172,6 +172,21 @@ func TestKeyCallSitesReadSecret(t *testing.T) {
 	}
 }
 
+// localConfig is a lab file (lab_exec_as_daemon) around services. As root,
+// where the lab never runs a child as root, every exec service gets user
+// 65534.
 func localConfig(services string) string {
-	return "version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\n\n" + services
+	return "version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\nlab_exec_as_daemon = true\n\n" + rootUser(services)
 }
+
+// rootUser adds user and group 65534 to every exec service when the tests
+// run as root.
+func rootUser(services string) string {
+	if os.Geteuid() != 0 {
+		return services
+	}
+	return strings.ReplaceAll(services, "backend = \"exec\"\n", "backend = \"exec\"\nuser = \"65534\"\ngroup = \"65534\"\n")
+}
+
+// testPolicy is a daemon running as 65532:65532 with no id lists.
+var testPolicy = DropPolicy{UID: 65532, GID: 65532}

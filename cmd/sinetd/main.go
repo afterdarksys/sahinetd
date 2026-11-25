@@ -25,6 +25,8 @@ var (
 )
 
 func main() {
+	// The exec helper: every exec child passes through it on Linux.
+	serve.ChildMain(os.Args[1:])
 	os.Exit(run(os.Args[1:]))
 }
 
