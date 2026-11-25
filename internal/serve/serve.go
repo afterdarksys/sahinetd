@@ -929,6 +929,25 @@ func (s *Server) serveSlot(ctx context.Context, sl *slot) {
 // metricsConns is the most metrics connections served at once.
 const metricsConns = 16
 
+// metricsTimeout bounds reading a whole metrics request and writing its
+// response. Tests shorten it.
+var metricsTimeout = 5 * time.Second
+
+// metricsServer serves one request per connection: keep-alives are off, so
+// a slot is held for at most one request, reading it (headers included) is
+// bounded by ReadTimeout, writing the answer by WriteTimeout, and headers
+// by MaxHeaderBytes (review 1 M3, recheck R4).
+func metricsServer(h http.Handler) *http.Server {
+	srv := &http.Server{
+		Handler:        h,
+		ReadTimeout:    metricsTimeout,
+		WriteTimeout:   metricsTimeout,
+		MaxHeaderBytes: 8 << 10,
+	}
+	srv.SetKeepAlivesEnabled(false)
+	return srv
+}
+
 func (s *Server) serveAccept(ctx context.Context, sl *slot) {
 	var bo backoff
 	for {
@@ -1064,12 +1083,7 @@ func (s *Server) openMetrics(f *config.File) error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{
-		Handler:           s.metrics.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       30 * time.Second,
-		MaxHeaderBytes:    8 << 10,
-	}
+	srv := metricsServer(s.metrics.Handler())
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
@@ -1084,7 +1098,7 @@ func (s *Server) openMetrics(f *config.File) error {
 	}
 	s.mu.Unlock()
 	go func() {
-		serr := srv.Serve(&capListener{Listener: ln, sem: make(chan struct{}, metricsConns)})
+		serr := srv.Serve(newCapListener(ln, metricsConns))
 		if serr != nil && !errors.Is(serr, http.ErrServerClosed) {
 			s.logCode("metrics", serr)
 		}

@@ -234,26 +234,40 @@ func (b *backoff) wait(ctx context.Context) bool {
 
 func (b *backoff) reset() { b.d = 0 }
 
-// capListener accepts at most cap connections at once; one over the cap is
-// closed at once, so a local client cannot hold every fd.
+// capListener accepts at most cap connections at once. Accept waits for a
+// free slot before it accepts, so a connection over the cap waits in the
+// kernel's queue, in order, instead of being closed: a local client holding
+// every slot delays a scraper by at most the server's timeouts, and cannot
+// shut it out (review 1 recheck R4).
 type capListener struct {
 	net.Listener
-	sem chan struct{}
+	sem  chan struct{}
+	done chan struct{}
+	once sync.Once
+}
+
+func newCapListener(ln net.Listener, n int) *capListener {
+	return &capListener{Listener: ln, sem: make(chan struct{}, n), done: make(chan struct{})}
 }
 
 func (l *capListener) Accept() (net.Conn, error) {
-	for {
-		c, err := l.Listener.Accept()
-		if err != nil {
-			return nil, err
-		}
-		select {
-		case l.sem <- struct{}{}:
-			return &capConn{Conn: c, release: func() { <-l.sem }}, nil
-		default:
-			_ = c.Close()
-		}
+	select {
+	case l.sem <- struct{}{}:
+	case <-l.done:
+		return nil, net.ErrClosed
 	}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &capConn{Conn: c, release: func() { <-l.sem }}, nil
+}
+
+// Close ends an Accept that is waiting for a slot, then closes the listener.
+func (l *capListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return l.Listener.Close()
 }
 
 type capConn struct {

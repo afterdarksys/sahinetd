@@ -83,7 +83,7 @@ What happens: an `EMFILE`, `ENFILE` or `ENOBUFS` from accept ends the loop while
 
 Fix:
 - **Accept loops:** a non-timeout, non-closed accept error is logged as a counter, then the loop backs off (5 ms doubling to 1 s, reset on success) and continues. Only `net.ErrClosed` or a done ctx ends a loop.
-- **Metrics:** the server gets `ReadHeaderTimeout` 5 s, `IdleTimeout` 30 s, `MaxHeaderBytes` 8 KiB, and a listener limited to 16 concurrent connections.
+- **Metrics:** the server gets `ReadHeaderTimeout` 5 s, `IdleTimeout` 30 s, `MaxHeaderBytes` 8 KiB, and a listener limited to 16 concurrent connections. The recheck changed this (R4 below).
 
 Tests:
 - the reviewer's `TestProbeAcceptEMFILE`, asserting that the service answers after the fd pressure clears;
@@ -245,6 +245,22 @@ Fix (`config.admitsAll`, the rule `allowRule` applies to config files and to `Ma
 Tests:
 - `TestWaitAllowRule`: the old `::/0` case is flipped. New cases: IPv4 bind with `::/0`, IPv6 bind with `0.0.0.0/0` and with `::ffff:0.0.0.0/96`, loopback v4 with `::/0` and `::1/128`, loopback v6 with `0.0.0.0/0` and `127.0.0.0/8`, `127.0.0.1/32` on a v4 loopback, `::ffff:0.0.0.0/96` on an IPv4 bind (accepted) and `::ffff:10.0.0.0/104` (refused), public binds with `10.0.0.0/8` (N7b), `127.0.0.0/8` and `203.0.0.0/8`, a /8 that holds the bind address, which fails if the `!nonLoop &&` guard is dropped (N7c).
 - `TestWaitAllowBothSources`: the same answers from a config file (public and `127.0.0.1` binds) and from a signed row, and TLS wait loads.
+
+### R4 (low): a local user could lock the scraper out of metrics
+
+`capListener` closed every connection over 16, and each held connection lived 30 s (`IdleTimeout`), so 16 idle connections refused every scrape.
+
+Fix (`serve/listen.go`, `serve.metricsServer`):
+- `capListener.Accept` waits for a free slot before it accepts. A connection over the cap stays in the kernel's accept queue, in order, and is served when a slot frees. `Close` ends an `Accept` that is waiting.
+- Keep-alives are off, so a slot holds one request.
+- `ReadTimeout` 5 s covers the whole request, headers included, and `WriteTimeout` 5 s the answer. `ReadHeaderTimeout` and `IdleTimeout` are dropped: `ReadTimeout` already bounds headers, and with keep-alives off there is no idle time. So the old mutation N6b (dropping `IdleTimeout`) no longer exists.
+- `MaxHeaderBytes` stays 8 KiB.
+- README: on loopback TCP a local user can still delay a scrape by the timeouts; only the mode 0600 Unix socket is lockout-proof.
+
+Tests:
+- `TestMetricsScraperOutlastsIdleHolders`: 16 idle connections hold every slot; a scrape with a short client timeout fails (N6, the cap), a scrape that waits is answered once the idle connections time out, and the server has closed every idle connection (`ReadTimeout`).
+- `TestMetricsServerLimits`: the response says `Connection: close`, a 32 KiB header is 431 (N6c), and the server's read, write and header limits are the configured ones. No test drives `WriteTimeout` itself: the metrics page fits in a socket buffer, so a client that never reads cannot stall the write.
+- `TestCapListener`: a connection over the cap is neither accepted nor closed until a slot frees, then it is the one accepted.
 
 ## Integration points (raised before the review)
 

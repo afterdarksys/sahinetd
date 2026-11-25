@@ -1,7 +1,7 @@
 package serve
 
 import (
-	"io"
+	"errors"
 	"net"
 	"os"
 	"sync/atomic"
@@ -46,20 +46,22 @@ func TestGrantLoopSurvivesEMFILE(t *testing.T) {
 	}
 }
 
-// Review 1 M3: the metrics listener serves at most metricsConns at once
-// and closes one over the cap at once.
+// Review 1 M3, recheck R4: the metrics listener serves at most cap
+// connections at once; one over the cap waits, unanswered, until a slot
+// frees, and is then served; Close ends an Accept waiting for a slot.
 func TestCapListener(t *testing.T) {
 	inner, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln := &capListener{Listener: inner, sem: make(chan struct{}, 2)}
-	defer ln.Close()
+	ln := newCapListener(inner, 2)
 	accepted := make(chan net.Conn, 4)
+	loop := make(chan error, 1)
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
+				loop <- err
 				return
 			}
 			accepted <- c
@@ -71,27 +73,40 @@ func TestCapListener(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer c.Close()
 		clients = append(clients, c)
 	}
 	held := []net.Conn{<-accepted, <-accepted}
-	clients[2].SetReadDeadline(time.Now().Add(2 * time.Second))
-	if _, err := clients[2].Read(make([]byte, 1)); err != io.EOF {
-		t.Fatalf("third connection over the cap: %v", err)
+	select {
+	case c := <-accepted:
+		t.Fatalf("a third connection was accepted over the cap: %v", c.RemoteAddr())
+	case <-time.After(300 * time.Millisecond):
+	}
+	clients[2].SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := clients[2].Read(make([]byte, 1)); !isTimeout(err) {
+		t.Fatalf("the waiting connection was closed: %v", err)
 	}
 	held[0].Close()
-	c, err := net.Dial("tcp", inner.Addr().String())
-	if err != nil {
+	var third net.Conn
+	select {
+	case third = <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the waiting connection was not accepted when a slot freed")
+	}
+	if third.RemoteAddr().String() != clients[2].LocalAddr().String() {
+		t.Fatalf("accepted %v, want the waiting %v", third.RemoteAddr(), clients[2].LocalAddr())
+	}
+	if err := ln.Close(); err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
 	select {
-	case got := <-accepted:
-		got.Close()
+	case err := <-loop:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("accept after close: %v", err)
+		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("a freed slot was not reused")
+		t.Fatal("Close did not end an Accept waiting for a slot")
 	}
 	held[1].Close()
-	for _, c := range clients {
-		c.Close()
-	}
+	third.Close()
 }
