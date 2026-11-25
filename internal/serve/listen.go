@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -210,4 +211,59 @@ func dupCloexec(fd int) (int, error) {
 	}
 	unix.CloseOnExec(n2)
 	return n2, nil
+}
+
+// backoff spaces out retries after an accept error that is not a timeout or
+// a closed listener (EMFILE, ENFILE, ENOBUFS): 5 ms doubling to 1 s, reset
+// by a success. The loop never ends on such an error, so a burst of fd
+// pressure does not leave a bound socket that no one accepts on.
+type backoff struct{ d time.Duration }
+
+func (b *backoff) wait(ctx context.Context) bool {
+	switch {
+	case b.d == 0:
+		b.d = 5 * time.Millisecond
+	case b.d < time.Second:
+		b.d *= 2
+	}
+	if b.d > time.Second {
+		b.d = time.Second
+	}
+	return sleepCtx(ctx, b.d)
+}
+
+func (b *backoff) reset() { b.d = 0 }
+
+// capListener accepts at most cap connections at once; one over the cap is
+// closed at once, so a local client cannot hold every fd.
+type capListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func (l *capListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.sem <- struct{}{}:
+			return &capConn{Conn: c, release: func() { <-l.sem }}, nil
+		default:
+			_ = c.Close()
+		}
+	}
+}
+
+type capConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *capConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
 }

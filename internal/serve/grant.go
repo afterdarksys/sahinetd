@@ -42,6 +42,7 @@ func (s *Server) openGrant(path string) error {
 }
 
 func (s *Server) acceptGrant(ln net.Listener) {
+	var bo backoff
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -49,8 +50,13 @@ func (s *Server) acceptGrant(ln net.Listener) {
 				return
 			}
 			s.logCode("grant", err)
-			return
+			// A dead grant loop would let every fleet listener lapse.
+			if !bo.wait(s.ctx) {
+				return
+			}
+			continue
 		}
+		bo.reset()
 		select {
 		case s.grantSlots <- struct{}{}:
 			go func() { defer func() { <-s.grantSlots }(); s.oneGrant(c) }()

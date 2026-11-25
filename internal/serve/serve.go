@@ -902,7 +902,11 @@ func (s *Server) serveSlot(ctx context.Context, sl *slot) {
 	}
 }
 
+// metricsConns is the most metrics connections served at once.
+const metricsConns = 16
+
 func (s *Server) serveAccept(ctx context.Context, sl *slot) {
+	var bo backoff
 	for {
 		if ctx.Err() != nil {
 			return
@@ -929,8 +933,12 @@ func (s *Server) serveAccept(ctx context.Context, sl *slot) {
 				return
 			}
 			s.logCode(sl.view().svc.Name, err)
-			return
+			if !bo.wait(ctx) {
+				return
+			}
+			continue
 		}
+		bo.reset()
 		go s.handleConn(ctx, sl, c)
 	}
 }
@@ -1035,6 +1043,8 @@ func (s *Server) openMetrics(f *config.File) error {
 	srv := &http.Server{
 		Handler:           s.metrics.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    8 << 10,
 	}
 	s.mu.Lock()
 	if s.stopped {
@@ -1050,7 +1060,7 @@ func (s *Server) openMetrics(f *config.File) error {
 	}
 	s.mu.Unlock()
 	go func() {
-		serr := srv.Serve(ln)
+		serr := srv.Serve(&capListener{Listener: ln, sem: make(chan struct{}, metricsConns)})
 		if serr != nil && !errors.Is(serr, http.ErrServerClosed) {
 			s.logCode("metrics", serr)
 		}
