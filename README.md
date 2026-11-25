@@ -1,0 +1,88 @@
+# sinetd
+
+sinetd is a small inetd for the SAH suite. One static process owns the listen sockets. A service is either `exec` (the accepted socket is the child's stdin, stdout, and stderr) or `proxy` (a byte bridge to a local upstream). TLS 1.3 is a wrap on either backend. There is no HTTP router, no builtin chargen, and no SSH.
+
+The binary is `sinetd`. Configuration is one TOML file, schema `sinetd/1`, default path `/etc/sinetd/sinetd.toml`. Unknown fields fail.
+
+## Commands
+
+```text
+sinetd check  [--config path]
+sinetd run    [--config path]
+sinetd reload [--config path] [--pid path]
+sinetd debug  --service name --peer ip [--config path]
+```
+
+`check` exits 0 and prints nothing when the file is usable. It exits 1 on overlap, a missing binary, a bad certificate, or an allow list that does not parse. `run` refuses the same input. `reload` sends SIGHUP to the pid in `--pid`, or to `pid_file` from the config. A bad generation keeps the running one. `debug` prints `accept` or `deny` for one peer against the file's allow list and does not bind.
+
+Exit 1 is a failed check or run. Exit 2 is usage.
+
+## Local lab
+
+`source = "local"` is the lab and outage path. It serves the services in the file and ignores fleet grants. Listeners are degraded, reason `source_local`.
+
+```toml
+version = "sinetd/1"
+
+[daemon]
+source = "local"
+
+[[service]]
+name = "git"
+listen = "tcp/127.0.0.1:9418"
+backend = "exec"
+command = ["/usr/bin/git", "daemon", "--inetd", "--base-path=/srv/git"]
+allow = ["127.0.0.0/8"]
+```
+
+The `user` field is Linux-only. On other kernels a requested uid is `drop_unsupported` and the child is not started. An empty user runs as the daemon uid.
+
+Production exec paths have to live under `/usr`. The sahinit unit's Landlock read set is `/etc/sinetd` and `/usr`, so a child inherits that and cannot execute `/bin/cat`. `/bin/cat` is a lab example only when the sandbox is not applied.
+
+## Fleet
+
+`source = "fleet"` ignores the file's service list at runtime. The file still parses, so a typo fails `check`. The host id and the control public key are required. Without the key, start returns `not_enrolled`.
+
+Grants arrive as one frame on the grant socket. See `docs/listen-lease.md`. A lease lives at most 300 seconds. The same table hash only extends the deadline. A lapsed lease closes the listeners and the process stays up. The next valid lease opens them. `source = "local"` is how the host keeps serving through that window.
+
+The `listen` action is not wired in systemapi. This daemon will not see a signed grant until that join exists.
+
+## Postgres proxy
+
+`bind = "public"` is the host's primary non-loopback address. It requires a non-empty allow list. An empty allow list denies every peer. `0.0.0.0` and `::` are rejected.
+
+```toml
+version = "sinetd/1"
+
+[daemon]
+source = "local"
+
+[[service]]
+name = "postgres"
+bind = "public"
+port = 5432
+proto = "tcp"
+backend = "proxy"
+upstream = "127.0.0.1:5432"
+tls = true
+cert = "/etc/sinetd/certs/postgres.crt"
+key = "/etc/sinetd/certs/postgres.key"
+proxy_protocol = "v2"
+allow = ["10.8.0.0/24"]
+```
+
+A proxy upstream is `127.0.0.1`, `::1`, or a socket under `upstream_root` (default `/run/sinetd/upstreams`). There is no DNS.
+
+PROXY protocol v2 is written to the upstream. It is never parsed from the peer.
+
+## Handoff limits
+
+UDP `wait` peeks one datagram, applies the allow list to that peer, and then hands the socket to the child. Datagrams that arrive after the handoff are the child's.
+
+TCP `wait` hands the listening socket to the child. The parent cannot see later accepts. The allow list is checked only as "non-empty" before the handoff. Unix sockets cannot use `wait`, because the parent must accept to read the peer uid.
+
+## Init
+
+The steady-state supervisor is sahinit. `units/sinetd.json` runs `/usr/local/sbin/sinetd` as uid 65532, with `net_bind_service`, `no_new_privs`, read-only `/etc/sinetd` and `/usr`, and read-write `/run/sinetd`. sahinit has no reload operation and no socket activation. sinetd binds its own sockets. The agent pushes listen grants to sinetd's socket.
+
+Logs are one structured line per decision on stderr: service, peer, local, decision, backend, and for exec the exit status and duration. Payloads, keys, and tokens are not logged. Metrics, when configured, listen on loopback TCP or a mode 0600 Unix socket and speak Prometheus text.

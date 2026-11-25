@@ -1,0 +1,5 @@
+/sinetd
+*.exe
+*.test
+*.out
+/dist
