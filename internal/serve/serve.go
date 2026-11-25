@@ -1085,11 +1085,11 @@ func (s *Server) serveSlot(ctx context.Context, sl *slot) {
 }
 
 // metricsConns is the most metrics connections served at once.
-const metricsConns = 16
+const metricsConns = 64
 
 // metricsTimeout bounds reading a whole metrics request and writing its
 // response. Tests shorten it.
-var metricsTimeout = 5 * time.Second
+var metricsTimeout = time.Second
 
 // metricsServer serves one request per connection: keep-alives are off, so
 // a slot is held for at most one request, reading it (headers included) is

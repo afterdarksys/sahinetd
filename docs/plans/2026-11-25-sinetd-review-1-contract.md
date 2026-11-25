@@ -254,9 +254,10 @@ Tests:
 Fix (`serve/listen.go`, `serve.metricsServer`):
 - `capListener.Accept` waits for a free slot before it accepts. A connection over the cap stays in the kernel's accept queue, in order, and is served when a slot frees. `Close` ends an `Accept` that is waiting.
 - Keep-alives are off, so a slot holds one request.
-- `ReadTimeout` 5 s covers the whole request, headers included, and `WriteTimeout` 5 s the answer. `ReadHeaderTimeout` and `IdleTimeout` are dropped: `ReadTimeout` already bounds headers, and with keep-alives off there is no idle time. So the old mutation N6b (dropping `IdleTimeout`) no longer exists.
+- `ReadTimeout` covers the whole request, headers included, and `WriteTimeout` the answer (5 s each, then 1 s after the second recheck). `ReadHeaderTimeout` and `IdleTimeout` are dropped: `ReadTimeout` already bounds headers, and with keep-alives off there is no idle time. So the old mutation N6b (dropping `IdleTimeout`) no longer exists.
 - `MaxHeaderBytes` stays 8 KiB.
 - README: on loopback TCP a local user can still delay a scrape by the timeouts; only the mode 0600 Unix socket is lockout-proof.
+- **Second recheck, item 3.** 96 queued connections trickling header bytes delayed a scrape 30 s, since the queue drained 16 per 5 s. The timeouts are now 1 s and the cap 64, so the same queue costs about a second. The README names the mode 0600 Unix socket as the production setting; on loopback TCP a local user can still delay a scrape. `TestMetricsTricklersDelayLittle` runs 96 tricklers against the production limits and requires the scrape within 3 s.
 
 Tests:
 - `TestMetricsScraperOutlastsIdleHolders`: 16 idle connections hold every slot; a scrape with a short client timeout fails (N6, the cap), a scrape that waits is answered once the idle connections time out, and the server has closed every idle connection (`ReadTimeout`).
