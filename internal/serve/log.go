@@ -54,7 +54,7 @@ func knownCode(s string) bool {
 		"drop_required", "drop_denied", "id_unlisted", "bad_ids", "lab_fleet", "state_dir",
 		"child_caps", "child_fds", "child_timeout", "exec_failed", "kill_failed", "unix_unreachable",
 		"run_as_required", "root_required", "bad_seq", "lease_stale", "seq_required",
-		"lease_state_legacy", "lease_state_mismatch":
+		"lease_state_legacy", "lease_state_mismatch", "lease_state_ahead":
 		return true
 	default:
 		return false

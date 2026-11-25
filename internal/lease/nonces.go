@@ -123,7 +123,10 @@ func (n *Nonces) Consume(nonce string, expires int64, now time.Time) ([]byte, er
 
 // pruneLocked drops persisted nonces whose lease expired more than Skew
 // ago: the daemon refuses a lease at or past its expiry, and the margin
-// covers a small backward clock step.
+// covers a small backward clock step. An expiry ahead of the clock, even
+// one loaded after a larger step back (lease_state_ahead), is live: its
+// lease applies once the clock reaches expiry minus MaxTTL, so it is kept
+// until it expires and counts toward NonceStateMax meanwhile.
 func (n *Nonces) pruneLocked(now time.Time) {
 	floor := now.Unix() - int64(Skew.Seconds())
 	for k, e := range n.exp {
@@ -137,13 +140,20 @@ func (n *Nonces) pruneLocked(now time.Time) {
 // the text belongs to key (the control key's fingerprint) and host, and
 // returns its metadata. It is strict: a wrong header, a malformed,
 // missing or duplicate line, an empty line, a missing final newline, more
-// than NonceStateMax entries, an expiry or sequence later than now plus
-// MaxTTL and Skew (no lease could carry it), or a sequence without the v2
-// latch (or the latch without one) is lease_state_bad; the older nonce-only
-// format is lease_state_legacy; another key or host is
-// lease_state_mismatch. In each case nothing is loaded.
+// than NonceStateMax entries, or a sequence without the v2 latch (or the
+// latch without one) is lease_state_bad; the older nonce-only format is
+// lease_state_legacy; another key or host is lease_state_mismatch. In each
+// case nothing is loaded.
+//
+// A well-formed file whose sequence or any expiry is later than now plus
+// MaxTTL and Skew (no lease this clock accepts could carry it) was written
+// before the daemon's clock stepped back. It is lease_state_ahead, and,
+// unlike the others, the state is returned and every nonce is loaded: the
+// mark comes from the control plane's clock and is the protection left
+// when the cold rule's no-step-back assumption is broken. The caller goes
+// cold and keeps them.
 func (n *Nonces) LoadState(body []byte, now time.Time, key, host string) (State, error) {
-	st, m, err := parseState(body, now)
+	st, m, ahead, err := parseState(body, now)
 	if err != nil {
 		return State{}, err
 	}
@@ -159,41 +169,48 @@ func (n *Nonces) LoadState(body []byte, now time.Time, key, host string) (State,
 		n.exp[k] = e
 	}
 	n.pruneLocked(now)
+	if ahead {
+		return st, errors.New("lease_state_ahead")
+	}
 	return st, nil
 }
 
-func parseState(body []byte, now time.Time) (State, map[string]int64, error) {
+func parseState(body []byte, now time.Time) (State, map[string]int64, bool, error) {
 	bad := errors.New("lease_state_bad")
 	if int64(len(body)) > MaxNonceState {
-		return State{}, nil, bad
+		return State{}, nil, false, bad
 	}
 	if bytes.HasPrefix(body, []byte(legacyStateHeader)) {
-		return State{}, nil, errors.New("lease_state_legacy")
+		return State{}, nil, false, errors.New("lease_state_legacy")
 	}
 	if !bytes.HasPrefix(body, []byte(stateHeader)) || body[len(body)-1] != '\n' {
-		return State{}, nil, bad
+		return State{}, nil, false, bad
 	}
 	lines := bytes.Split(body[len(stateHeader):len(body)-1], []byte("\n"))
 	if len(lines) < 4 {
-		return State{}, nil, bad
+		return State{}, nil, false, bad
 	}
 	ceiling := now.Unix() + int64(MaxTTL.Seconds()) + int64(Skew.Seconds())
+	ahead := false
 	var st State
 	if !stateKeyRe.Match(lines[0]) {
-		return State{}, nil, bad
+		return State{}, nil, false, bad
 	}
 	st.Key = string(lines[0][len("key="):])
 	host, ok := bytes.CutPrefix(lines[1], []byte("host="))
 	if !ok || len(host) == 0 || len(host) > maxStateHost {
-		return State{}, nil, bad
+		return State{}, nil, false, bad
 	}
 	st.Host = string(host)
 	if !stateSeqRe.Match(lines[2]) {
-		return State{}, nil, bad
+		return State{}, nil, false, bad
 	}
 	seq, err := strconv.ParseInt(string(lines[2][len("seq="):]), 10, 64)
-	if err != nil || seq > MaxSeq || seq > ceiling*1_000_000 {
-		return State{}, nil, bad
+	if err != nil || seq > MaxSeq {
+		return State{}, nil, false, bad
+	}
+	if seq > ceiling*1_000_000 {
+		ahead = true
 	}
 	st.Seq = seq
 	switch string(lines[3]) {
@@ -201,30 +218,33 @@ func parseState(body []byte, now time.Time) (State, map[string]int64, error) {
 	case "v2=1":
 		st.V2 = true
 	default:
-		return State{}, nil, bad
+		return State{}, nil, false, bad
 	}
 	if st.V2 != (st.Seq > 0) {
-		return State{}, nil, bad
+		return State{}, nil, false, bad
 	}
 	m := map[string]int64{}
 	if len(lines) == 4 {
-		return st, m, nil
+		return st, m, ahead, nil
 	}
 	for _, line := range lines[4:] {
 		if !nonceLineRe.Match(line) || len(m) >= NonceStateMax {
-			return State{}, nil, bad
+			return State{}, nil, false, bad
 		}
 		nonce, expText, _ := bytes.Cut(line, []byte(" "))
 		e, err := strconv.ParseInt(string(expText), 10, 64)
-		if err != nil || e > ceiling {
-			return State{}, nil, bad
+		if err != nil {
+			return State{}, nil, false, bad
+		}
+		if e > ceiling {
+			ahead = true
 		}
 		if _, dup := m[string(nonce)]; dup {
-			return State{}, nil, bad
+			return State{}, nil, false, bad
 		}
 		m[string(nonce)] = e
 	}
-	return st, m, nil
+	return st, m, ahead, nil
 }
 
 // EncodeState is the state text for st and nonce lines from Consume.

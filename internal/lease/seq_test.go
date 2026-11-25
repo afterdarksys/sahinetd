@@ -141,7 +141,7 @@ func TestStateMetadata(t *testing.T) {
 	for name, text := range map[string]string{
 		"latch without mark": "sinetd-state/2\nkey=" + testKey + "\nhost=" + testHost + "\nseq=0\nv2=1\n",
 		"mark without latch": "sinetd-state/2\nkey=" + testKey + "\nhost=" + testHost + "\nseq=5\nv2=0\n",
-		"mark beyond lease":  fmt.Sprintf("sinetd-state/2\nkey=%s\nhost=%s\nseq=%d\nv2=1\n", testKey, testHost, ceiling+1),
+		"ahead, no latch":    fmt.Sprintf("sinetd-state/2\nkey=%s\nhost=%s\nseq=%d\nv2=0\n", testKey, testHost, ceiling+1),
 		"mark above max":     "sinetd-state/2\nkey=" + testKey + "\nhost=" + testHost + "\nseq=9007199254740992\nv2=1\n",
 		"mark leading zero":  "sinetd-state/2\nkey=" + testKey + "\nhost=" + testHost + "\nseq=05\nv2=1\n",
 		"latch 2":            "sinetd-state/2\nkey=" + testKey + "\nhost=" + testHost + "\nseq=5\nv2=2\n",
@@ -159,5 +159,95 @@ func TestStateMetadata(t *testing.T) {
 	at := fmt.Sprintf("sinetd-state/2\nkey=%s\nhost=%s\nseq=%d\nv2=1\n", testKey, testHost, ceiling)
 	if _, err := lease.NewNonces().LoadState([]byte(at), now, testKey, testHost); err != nil {
 		t.Errorf("mark at the ceiling: %v", err)
+	}
+}
+
+// Recheck of batch B: a well-formed state whose mark or a nonce expiry is
+// beyond the clock plus MaxTTL and Skew was written before the clock
+// stepped back. It is lease_state_ahead, and the mark, the latch and every
+// nonce are kept, not discarded: an ahead nonce is still replay, and is not
+// pruned while the clock is behind it. Another key or host, or any
+// malformation, still loads nothing.
+func TestStateAhead(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	ceil := now.Unix() + int64((lease.MaxTTL + lease.Skew).Seconds())
+	meta := func(seq int64, key string) string {
+		v2 := 0
+		if seq > 0 {
+			v2 = 1
+		}
+		return fmt.Sprintf("sinetd-state/2\nkey=%s\nhost=%s\nseq=%d\nv2=%d\n", key, testHost, seq, v2)
+	}
+	nonces := fmt.Sprintf("%s %d\n%s %d\n%s %d\n", nonceN(1), now.Unix()+10, nonceN(2), ceil, nonceN(3), ceil+400)
+	for name, c := range map[string]struct {
+		body string
+		seq  int64
+	}{
+		"mark ahead":  {meta((ceil+1)*1_000_000, testKey) + nonces, (ceil + 1) * 1_000_000},
+		"nonce ahead": {meta(0, testKey) + nonces, 0},
+	} {
+		n := lease.NewNonces()
+		st, err := n.LoadState([]byte(c.body), now, testKey, testHost)
+		if code(err) != "lease_state_ahead" || st.Seq != c.seq || st.V2 != (c.seq > 0) || st.Key != testKey || st.Host != testHost {
+			t.Errorf("%s: %+v %v", name, st, err)
+			continue
+		}
+		// Still behind the ahead nonce: kept, and replay, through to the
+		// time its lease could apply.
+		for _, r := range []struct {
+			i  int
+			at int64
+		}{{2, now.Unix() + 60}, {3, now.Unix() + 60}, {3, ceil + 400 - 300}, {3, ceil + 400 + 30}} {
+			at := time.Unix(r.at, 0)
+			if _, err := n.Consume(nonceN(r.i), at.Unix()+100, at); code(err) != "replay" {
+				t.Errorf("%s: nonce %d at %d: %v", name, r.i, r.at, err)
+			}
+		}
+	}
+	// A mark ahead in a file for another key, or with any malformation, is
+	// not kept.
+	for name, body := range map[string]string{
+		"other key":   meta((ceil+1)*1_000_000, strings.Repeat("b", 64)) + nonces,
+		"bad line":    meta((ceil+1)*1_000_000, testKey) + nonces + "x\n",
+		"ahead nonce": meta((ceil+1)*1_000_000, testKey) + nonceN(9) + " 0" + fmt.Sprint(ceil+5) + "\n",
+	} {
+		n := lease.NewNonces()
+		st, err := n.LoadState([]byte(body), now, testKey, testHost)
+		if err == nil || code(err) == "lease_state_ahead" || st != (lease.State{}) {
+			t.Errorf("%s: %+v %v", name, st, err)
+		}
+		if _, err := n.Consume(nonceN(3), now.Unix()+100, now); err != nil {
+			t.Errorf("%s: a refused state loaded a nonce: %v", name, err)
+		}
+	}
+}
+
+// Recheck of batch B: ahead nonces count toward NonceStateMax. A full set
+// of them loads, a new nonce is lease_state_full while they are live, and
+// there is room once the clock passes their expiry by Skew. One more than
+// the cap is lease_state_bad.
+func TestStateAheadCap(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	exp := now.Unix() + 1000
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("sinetd-state/2\nkey=%s\nhost=%s\nseq=%d\nv2=1\n", testKey, testHost, exp*1_000_000))
+	for i := 0; i < lease.NonceStateMax; i++ {
+		b.WriteString(fmt.Sprintf("%s %d\n", nonceN(i), exp))
+	}
+	n := lease.NewNonces()
+	if _, err := n.LoadState([]byte(b.String()), now, testKey, testHost); code(err) != "lease_state_ahead" {
+		t.Fatal(err)
+	}
+	if _, err := n.Consume(nonceN(lease.NonceStateMax), now.Unix()+100, now); code(err) != "lease_state_full" {
+		t.Fatalf("past the cap with ahead nonces: %v", err)
+	}
+	at := time.Unix(exp, 0).Add(lease.Skew + time.Second)
+	lines, err := n.Consume(nonceN(lease.NonceStateMax), at.Unix()+100, at)
+	if err != nil || strings.Count(string(lines), "\n") != 1 {
+		t.Fatalf("after they expired: %d lines, %v", strings.Count(string(lines), "\n"), err)
+	}
+	b.WriteString(fmt.Sprintf("%s %d\n", nonceN(lease.NonceStateMax), exp))
+	if _, err := lease.NewNonces().LoadState([]byte(b.String()), now, testKey, testHost); code(err) != "lease_state_bad" {
+		t.Fatalf("%d ahead entries: %v", lease.NonceStateMax+1, err)
 	}
 }

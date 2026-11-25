@@ -835,6 +835,14 @@ func WritePID(path string, pid int) error {
 // step back between t0 and start, the same clock lease expiry uses, and
 // that the earlier instance ran this Verify (MaxTTL 300 s). A fresh 300 s
 // lease is accepted about a second after start; a shorter one waits.
+//
+// A well-formed file whose mark or a nonce expiry is beyond this clock
+// plus MaxTTL and Skew (lease_state_ahead) shows the clock stepped back,
+// which breaks that assumption. The daemon is cold as above, but keeps the
+// file's mark, latch and nonces: the mark is the control plane's clock, so
+// ordering by seq still holds and the nonces still refuse replays. Every
+// lease is lease_stale until the control plane signs past the mark;
+// `sinetd reset-state` is the override if it never will.
 func (s *Server) loadNonces(path, keyFP, host string) {
 	now := s.now()
 	s.removeStaleTemps(path)

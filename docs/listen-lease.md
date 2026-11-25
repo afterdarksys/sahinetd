@@ -74,9 +74,11 @@ v2=<1 once a v2 lease has applied, else 0>
 ...
 ```
 
-`seq` and `v2` agree (`seq=0` exactly when `v2=0`). A mark or an expiry later than the daemon's clock plus 330 s, more than 4096 nonces, a duplicate, an empty line or any other deviation is malformed. The file is written as a fresh 0600 temp file, fsynced, renamed into place, and the directory fsynced.
+`seq` and `v2` agree (`seq=0` exactly when `v2=0`). More than 4096 nonces, a duplicate, an empty line or any other deviation is malformed. A well-formed file whose mark or an expiry is later than the daemon's clock plus 330 s was written before the clock stepped back (`lease_state_ahead`, below). The file is written as a fresh 0600 temp file, fsynced, renamed into place, and the directory fsynced.
 
 At start, a missing, unreadable or malformed file, the older nonce-only `sinetd-nonces/1` format (not migrated: it has no mark), or a file for another control key or host makes the daemon cold, with mark 0 and no latch: it refuses any lease expiring within 300 seconds of its start (`lease_state_cold`) and accepts a later-expiring one. Every lease an earlier instance could have applied expires by then, so the cold rule covers both replay and order across the lost state. While cold nothing is written; the mark and the latch are kept in memory and enforced, and the first write once now reaches the floor carries them. After that every lease is written (the warm latch), even if the clock steps back.
+
+The cold rule assumes the daemon's clock did not step back. When it did, by more than 30 s, and the file shows it (`lease_state_ahead`: the mark or an expiry is beyond the clock plus 330 s), the daemon is cold as above but keeps the file's mark, latch and nonces instead of starting from mark 0. The mark is the control plane's clock, so a lease at or below it is still `lease_stale` and a kept nonce is still `replay`; the cold rule applies on top. A kept nonce is pruned only once the clock passes its expiry by 30 s, and counts toward the 4096 meanwhile. Until the control plane signs past the mark every lease is `lease_stale`; if it never will, `sinetd reset-state` is the override. A malformed file, or one for another key or host, still keeps nothing.
 
 `sinetd reset-state` (root only) removes the state file, for a mark that has run ahead of the control plane; stop the daemon first. The next start is cold. When the clock is strictly after `expires_unix`, fleet listeners close and the process stays up. The next valid lease opens them again.
 

@@ -352,3 +352,113 @@ func TestSeqWriteFailureKeepsMark(t *testing.T) {
 		t.Fatalf("the same seq after the failure: %v", err)
 	}
 }
+
+// Recheck of batch B (the reviewer's clock-step probe): A opens the
+// listener, B (a later revocation) closes it, and the daemon restarts with
+// its clock 400 s behind, so the saved mark and A's nonce are beyond the
+// clock plus 330 s. The daemon is cold but keeps the mark, the latch and
+// the nonces: once its clock passes A's issue time A is lease_stale and
+// A's nonce under a later seq is replay; refusals write nothing; the first
+// warm write carries the loaded nonces, and a second restart still refuses
+// both.
+func TestSeqClockStepBackKeepsMark(t *testing.T) {
+	nf := nonceFixture(t, warmNonces(t, t.TempDir()))
+	a := nf.start(t)
+	t0 := nf.clock.Load()
+	opener := nf.seqFrame(t, "", nonceOf('a'), us(t0, 0), t0+300)
+	reuse := nf.seqFrame(t, "", nonceOf('a'), us(t0+20, 0), t0+300)
+	if err := a.ApplyGrant(os.Getuid(), opener); err != nil {
+		t.Fatal(err)
+	}
+	nf.clock.Store(t0 + 10)
+	if err := a.ApplyGrant(os.Getuid(), nf.seqFrame(t, emptyTable, nonceOf('b'), us(t0+10, 0), t0+70)); err != nil {
+		t.Fatal(err)
+	}
+	if a.LocalAddr("echo") != nil {
+		t.Fatal("the revocation left the listener open")
+	}
+	a.Close()
+	nf.clock.Store(t0 + 10 - 400)
+	b := nf.start(t)
+	b.mu.Lock()
+	hwm, v2, floor := b.hwm, b.v2, b.coldFloor
+	b.mu.Unlock()
+	if hwm != us(t0+10, 0) || !v2 || floor != t0+10-400+300 {
+		t.Fatalf("after the step back: mark %d latch %v floor %d", hwm, v2, floor)
+	}
+	before, _ := os.Lstat(nf.cfg.NonceFile)
+	nf.clock.Store(t0 + 2)
+	if err := b.ApplyGrant(os.Getuid(), opener); code(err) != "lease_stale" {
+		t.Fatalf("A after the step back: %v", err)
+	}
+	if err := b.ApplyGrant(os.Getuid(), reuse); code(err) != "replay" {
+		t.Fatalf("A's nonce under a later seq: %v", err)
+	}
+	if b.LocalAddr("echo") != nil {
+		t.Fatal("rolled back: A reopened the listener")
+	}
+	sameEntry(t, nf.cfg.NonceFile, before)
+	if err := b.ApplyGrant(os.Getuid(), nf.seqFrame(t, emptyTable, nonceOf('c'), us(t0+20, 1), t0+100)); err != nil {
+		t.Fatal(err)
+	}
+	body := readState(t, nf.cfg.NonceFile)
+	for _, want := range []string{
+		fmt.Sprintf("\nseq=%d\nv2=1\n", us(t0+20, 1)),
+		fmt.Sprintf("\n%s %d\n", nonceOf('a'), t0+300),
+		fmt.Sprintf("\n%s %d\n", nonceOf('b'), t0+70),
+		fmt.Sprintf("\n%s %d\n", nonceOf('c'), t0+100),
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("first warm write %q lacks %q", body, want)
+		}
+	}
+	b.Close()
+	c := nf.start(t)
+	if err := c.ApplyGrant(os.Getuid(), opener); code(err) != "lease_stale" {
+		t.Fatalf("A after the second restart: %v", err)
+	}
+	if err := c.ApplyGrant(os.Getuid(), nf.seqFrame(t, "", nonceOf('a'), us(t0+30, 0), t0+300)); code(err) != "replay" {
+		t.Fatalf("A's nonce after the second restart: %v", err)
+	}
+}
+
+// Recheck of batch B: a file with no mark but a nonce beyond the clock plus
+// 330 s is ahead too. The cold rule still applies on top (a lease expiring
+// at the floor is lease_state_cold), the ahead nonce is still replay,
+// nothing is written while cold, and the first warm write keeps it.
+func TestSeqAheadNonceStaysCold(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nonces")
+	nf := nonceFixture(t, path)
+	now := nf.clock.Load()
+	pub, _ := testKeys()
+	body := lease.EncodeState(lease.State{Key: keyFP(pub), Host: "host-1"}, []byte(fmt.Sprintf("%s %d\n", nonceOf('a'), now+700)))
+	writeMode(t, path, body, 0o600)
+	before, _ := os.Lstat(path)
+	s := nf.start(t)
+	if err := s.ApplyGrant(os.Getuid(), nf.seqFrame(t, "", nonceOf('1'), us(now, 0), now+300)); code(err) != "lease_state_cold" {
+		t.Fatalf("within the floor: %v", err)
+	}
+	nf.clock.Add(1)
+	if err := s.ApplyGrant(os.Getuid(), nf.seqFrame(t, "", nonceOf('a'), us(now+1, 0), now+301)); code(err) != "replay" {
+		t.Fatalf("the ahead nonce: %v", err)
+	}
+	if err := s.ApplyGrant(os.Getuid(), nf.seqFrame(t, "", nonceOf('2'), us(now+1, 1), now+301)); err != nil {
+		t.Fatalf("past the floor: %v", err)
+	}
+	sameEntry(t, path, before)
+	// The first warm write, with the nonce still beyond the clock plus
+	// 330 s, keeps it, and a restart still refuses it.
+	nf.clock.Store(now + 300)
+	if err := s.ApplyGrant(os.Getuid(), nf.seqFrame(t, "", nonceOf('3'), us(now+300, 0), now+400)); err != nil {
+		t.Fatal(err)
+	}
+	if got := readState(t, path); !strings.Contains(got, fmt.Sprintf("\n%s %d\n", nonceOf('a'), now+700)) {
+		t.Fatalf("first warm write dropped the ahead nonce: %q", got)
+	}
+	s.Close()
+	r := nf.start(t)
+	nf.clock.Add(1)
+	if err := r.ApplyGrant(os.Getuid(), nf.seqFrame(t, "", nonceOf('a'), us(now+301, 0), now+601)); code(err) != "replay" {
+		t.Fatalf("the ahead nonce after the restart: %v", err)
+	}
+}

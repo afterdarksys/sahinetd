@@ -632,7 +632,7 @@ Design, as built (each claim checked against the code):
 Departures and decisions:
 - **`require_seq` defaults to false.** True would refuse every v1 grant a not-yet-upgraded control plane signs, breaking the daemons-first order; the latch already makes v1 stale on a daemon once it has applied v2, so the residual is v1 leases from a control plane that never signs v2. It is the documented production setting once the control plane signs v2.
 - **The order of the checks** puts `seq_required` and `bad_seq` before the cold rule and `lease_stale` after it. All refuse before the nonce is spent, so the order changes only the code reported.
-- **A loaded mark beyond the daemon's clock plus 330 s is malformed (cold, mark 0)**, the same rule the nonce lines already had. Keeping it instead would refuse every lease until the clock caught up. Either way the cold rule assumes the clock did not step back.
+- **A loaded mark beyond the daemon's clock plus 330 s is malformed (cold, mark 0)**, the same rule the nonce lines already had. Keeping it instead would refuse every lease until the clock caught up. Either way the cold rule assumes the clock did not step back. (Superseded by S1 in "Recheck of batch B": such a file is now kept, cold.)
 - **New codes** in the receipt and `Code`: `bad_seq`, `lease_stale`, `seq_required`, `lease_state_legacy`, `lease_state_mismatch` (the last two only in the start log).
 
 Tests: `TestSplitSeq`, `TestSeqWindow`, `TestSeqTable`, `TestStateMetadata` (lease); `TestSeqRollbackRefused` (the m5 probe, and a second lease at the mark), `TestSeqRenewalOrder` (stale shortening refused, later seq with shorter expiry accepted, generation kept, receipt hash, no rebind, v1 after v2), `TestSeqV1ToV2SameTable`, `TestSeqRestart` (replay and an older lease refused after a restart, the state text), `TestSeqOutsideWindow`, `TestRequireSeq`, `TestSeqStateMismatchCold` (other key, other host, legacy), `TestSeqColdThenWarm`, `TestSeqWriteFailureKeepsMark` (serve); `TestRequireSeqOption` (config); `TestResetStateRefusals`, `TestResetStateRoot` (Linux, root), `TestResetStateCommand`; `TestSystemAPIListenVector` (both vectors). End to end, systemapi.io `tests/listen-daemon.test.js` runs the m5 probe, renewals, a restart, the cold start and `require_seq` against the built binary, and `systemapi-agent` `TestListenRealDaemon` runs a Node-issued v2 lease through the real agent dispatcher into this daemon, an older seq refused, a revocation, and a cold daemon refusing the same lease.
@@ -649,6 +649,43 @@ Tests: `TestSplitSeq`, `TestSeqWindow`, `TestSeqTable`, `TestStateMetadata` (lea
 | same table on the payload hash; receipt hash not renewed; rows parsed from the v2 payload; state bound to a wrong key | killed (`TestSeqV1ToV2SameTable`, `TestSeqRenewalOrder`, the v2 tests, every warm test) |
 | `lease_stale` not a known code (receipt says `backend`) | killed (`TestSeqRollbackRefused`) |
 | reset-state: no root check (macOS, as a user), no regular-file check, no directory rules, links followed, local file accepted, run_as root accepted | killed (`TestResetStateRefusals`, `TestResetStateRoot`) |
+
+## Recheck of batch B
+
+The recheck of `aa88de7` found one defect and one parser looseness.
+
+### S1 (low-medium, reproduced): a clock step back plus a restart erased the mark and the nonces
+
+`parseState` treated a loaded `seq` above (clock + 330 s) * 10^6, or a nonce expiry above clock + 330 s, as a malformed file, and `loadNonces` then went cold with mark 0 and no nonces. Probe: A (opens a listener, seq t, expiry t+300) applies; B (revocation, seq t+10) applies; the daemon restarts with its clock 400 s behind; the file is discarded; once the clock passes t+1, A applies again (rollback, and A's nonce replayed). Reproduced on `aa88de7`'s code by `TestSeqClockStepBackKeepsMark` (A applied: `<nil>`). The ceiling rule fired essentially only when the cold rule's no-step-back assumption was already broken, which is exactly when the control-plane-clock mark is the protection left.
+
+Fix: such a file is `lease_state_ahead`. `LoadState` checks key and host first (a mismatch still loads nothing), then returns the state and loads every nonce with that code; `loadNonces` goes cold (floor start + 300) as for any load error but keeps the mark, the latch and the nonces. `lease_state_ahead` appears only in the start log.
+
+What the state guarantees after a step back:
+- **Order.** The mark is a control-plane issue time, independent of the daemon's clock, so `lease_stale` still refuses every lease at or below it. Rollback across the restart needs a lease with seq above the mark, which the control plane signs only after B.
+- **Replay.** Every kept nonce is still `replay`, under any seq.
+- **The cold rule still applies on top.** It covers what the file cannot: leases an earlier instance applied while it was itself cold and did not write. That part still assumes no step back; a step back inside such a window is the residual the cold rule always had. Nothing is written until the clock reaches the floor.
+- **Liveness.** The control plane's seq is strictly increasing per host (`GREATEST(last+1, now)`), so its next lease is above the mark whatever the daemon's clock says; what holds leases back while the daemon's clock is behind is `Verify`'s expiry bound (`expiry_too_far`), unchanged by this fix. If the control plane can never exceed the mark (its own clock jumped ahead and its counter was reset), every lease is `lease_stale` and `sinetd reset-state` is the override, as before.
+
+Pruning: an entry is dropped only once the clock passes its expiry by Skew (30 s), as before. An expiry ahead of a stepped-back clock is live (its lease becomes acceptable once the clock reaches expiry - 300), so it is kept, and it counts toward `NonceStateMax`. The set stays bounded: the parser refuses a file with more than 4096 entries, and `Consume` refuses a 4097th live one with `lease_state_full`; with a full set of ahead nonces that is a refusal until they expire, fail closed. A full set needs more than 13 leases a second, which the control plane does not sign.
+
+The write path under a stepped-back clock: the first warm write encodes the whole in-memory set (only entries past expiry + 30 s are pruned) and a mark that is the loaded mark or a later seq (a lease applies only above it), so it drops neither a loaded mark nor a loaded nonce; a restart afterwards still refuses both (`TestSeqClockStepBackKeepsMark`, `TestSeqAheadNonceStaysCold`).
+
+A genuinely corrupt file (unparseable, wrong key or host, inconsistent latch, over the cap) is still cold with mark 0. Decided: a parseable `seq` from an otherwise damaged file is not kept as a lower bound. The daemon writes by temp file, fsync and rename, so a damaged file comes from disk damage or another writer, and its seq line is no more trustworthy than the rest: a garbled digit can only raise it, which locks the daemon out until `reset-state`; a file for another key or host belongs to another seq space. The residual is a step back and a corrupted file together, the same residual the cold rule always had.
+
+Tests: `TestStateAhead` (mark ahead, nonce ahead: state returned, nonces replay before and after their lease becomes applicable; another key, a bad line, a malformed ahead nonce: nothing kept), `TestStateAheadCap` (4096 ahead nonces load; the next is `lease_state_full`; room once they expire; 4097 is `lease_state_bad`), `TestSeqClockStepBackKeepsMark` (the probe: mark, latch and floor after the restart, A `lease_stale`, A's nonce under a later seq `replay`, refusals write nothing, the first warm write carries the nonces and the new mark, a second restart refuses both), `TestSeqAheadNonceStaysCold` (an ahead nonce with no mark: cold on top, replay, nothing written while cold, kept by the first warm write and after a restart). The pinned cases changed with the code: "mark beyond lease" and "beyond any lease" in `TestStateMetadata` and `TestNonceStateStrict` are now an ahead mark without its latch and an ahead nonce followed by a bad line, both still `lease_state_bad`.
+
+| Mutation (rsync copy) | Result |
+| --- | --- |
+| ahead mark refused as malformed (the old rule) | killed (`TestSeqClockStepBackKeepsMark`, `TestStateAhead`, `TestStateAheadCap`) |
+| ahead nonce refused as malformed (the old rule) | killed (`TestSeqAheadNonceStaysCold`, `TestSeqClockStepBackKeepsMark`, `TestStateAhead`, `TestStateAheadCap`) |
+| ahead: nonces not loaded | killed (same four) |
+| ahead loaded warm (`LoadState` returns nil) | killed (same four) |
+| serve treats `lease_state_ahead` as warm | killed (`TestSeqAheadNonceStaysCold`, `TestSeqClockStepBackKeepsMark`) |
+| serve zeroes the mark on any load error | killed (`TestSeqClockStepBackKeepsMark`) |
+| prune drops expiries ahead of the clock | killed (same four) |
+| parse cap removed; `Consume` cap removed | killed (`TestStateAheadCap`) |
+| first warm write drops ahead nonces | killed (`TestSeqAheadNonceStaysCold`) |
+| first warm write writes mark 0 | killed (`TestSeqClockStepBackKeepsMark`) |
 
 ## Integration points (raised before the review)
 

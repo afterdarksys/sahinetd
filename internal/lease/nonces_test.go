@@ -113,7 +113,7 @@ func TestNonceStateStrict(t *testing.T) {
 		"extra field":        hdr + nonceN(1) + " " + exp + " x\n",
 		"duplicate":          hdr + line + line,
 		"overflow":           hdr + nonceN(1) + " 9999999999999999999\n",
-		"beyond any lease":   hdr + nonceN(1) + " " + fmt.Sprint(now.Unix()+int64((lease.MaxTTL+lease.Skew).Seconds())+1) + "\n",
+		"ahead, then bad":    hdr + nonceN(1) + " " + fmt.Sprint(now.Unix()+int64((lease.MaxTTL+lease.Skew).Seconds())+1) + "\n" + nonceN(2) + " 0" + exp + "\n",
 		"trailing bytes":     hdr + line + "x",
 		"header only, no nl": strings.TrimSuffix(hdr, "\n"),
 	} {
