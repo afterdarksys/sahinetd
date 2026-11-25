@@ -607,18 +607,14 @@ func (s *Server) applyGrantLocked(uid int, frame []byte) error {
 	// file is left missing or malformed and the nonce stays in memory: a
 	// restart is then cold again with a later floor, which covers every
 	// lease this instance consumed. Once now reaches coldFloor every lease
-	// an earlier instance consumed has expired, so the full set is written
-	// and the daemon is warm.
+	// an earlier instance consumed has expired, so the full set is written.
+	// coldFloor stays set: from then on every lease at or below it is
+	// already refused as expired.
 	if coldFloor == 0 || s.now().Unix() >= coldFloor {
 		if err := writeNonceState(nonceFile, state); err != nil {
 			err = fmt.Errorf("lease_state: %w", err)
 			s.grantLog(err)
 			return err
-		}
-		if coldFloor != 0 {
-			s.mu.Lock()
-			s.coldFloor = 0
-			s.mu.Unlock()
 		}
 	}
 	rows, err := lease.Parse(payload)
