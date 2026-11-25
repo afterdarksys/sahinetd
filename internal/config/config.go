@@ -534,7 +534,35 @@ func allowRule(svc *Service) error {
 	if nonLoop && len(svc.Nets) == 0 {
 		return errors.New("public_allow")
 	}
+	if svc.Wait && svc.Backend == "exec" {
+		// A TCP wait child accepts for itself, so no allow list can apply
+		// to its peers: the list must already admit every peer that can
+		// reach the socket (review 1 M4).
+		if svc.Proto == "tcp" && !admitsAll(svc.Nets, nonLoop) {
+			return errors.New("wait_allow")
+		}
+		// A UDP child owns the socket after the first datagram; idle
+		// makes it end so the parent gates the next peer again.
+		if svc.Proto == "udp" && svc.Idle <= 0 {
+			return errors.New("udp_idle_required")
+		}
+	}
 	return nil
+}
+
+// admitsAll reports whether nets admit every peer of a socket: a /0 for a
+// non-loopback bind, or for a loopback bind a net holding the loopback
+// address.
+func admitsAll(nets []net.IPNet, nonLoop bool) bool {
+	for _, n := range nets {
+		if ones, _ := n.Mask.Size(); ones == 0 {
+			return true
+		}
+		if !nonLoop && (n.Contains(net.IPv4(127, 0, 0, 1)) || n.Contains(net.IPv6loopback)) {
+			return true
+		}
+	}
+	return false
 }
 
 func loopbackAddr(addr string) bool {

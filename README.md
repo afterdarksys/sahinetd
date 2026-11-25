@@ -79,13 +79,13 @@ PROXY protocol v2 is written to the upstream. It is never parsed from the peer.
 
 UDP proxy requests default to a five-second response deadline when `idle` is omitted; cancelling a service also closes its outstanding upstream sockets.
 
-UDP `wait` peeks one datagram, applies the allow list to that peer, and then hands the socket to the child. Datagrams that arrive after the handoff are the child's.
+UDP `wait` peeks one datagram, applies the allow list to that peer, and then hands the socket to the child. Datagrams that arrive after the handoff are the child's, so a UDP exec service must set `idle` (`udp_idle_required`): the child ends when idle and the parent gates the next peer. A UDP allow list rests on the datagram's source address, which a sender can forge: it is a filter, not authentication.
 
-TCP `wait` hands the listening socket to the child. The parent cannot see later accepts. The allow list is checked only as "non-empty" before the handoff. Unix sockets cannot use `wait`, because the parent must accept to read the peer uid.
+TCP `wait` hands the listening socket to the child. The parent cannot see later accepts, so no allow list can apply to them: a TCP `wait` service is refused (`wait_allow`) unless its allow list already admits every peer that can reach the socket, a `/0`, or for a loopback bind a net holding the loopback address. Unix sockets cannot use `wait`, because the parent must accept to read the peer uid.
 
 ## Init
 
-The steady-state supervisor is sahinit. `units/sinetd.json` runs `/usr/local/sbin/sinetd` as uid 65532, with `net_bind_service`, `no_new_privs`, read-only `/etc/sinetd` and `/usr`, and read-write `/run/sinetd`. sahinit has no reload operation and no socket activation. sinetd binds its own sockets. The agent pushes listen grants to sinetd's socket.
+The steady-state supervisor is sahinit. `units/sinetd.json` runs `/usr/local/sbin/sinetd` as uid 65532, with `net_bind_service`, `no_new_privs`, read-only `/etc/sinetd` and `/usr`, and read-write `/run/sinetd`. sahinit's `ctl reload` runs only a sash unit's `reload` entry, so it cannot reload this exec unit: reload sinetd with `sinetd reload` (SIGHUP). sahinit has no socket activation. sinetd binds its own sockets. The agent pushes listen grants to sinetd's socket.
 
 Logs are one structured line per decision on stderr: service, peer, local, decision, backend, and for exec the exit status and duration. Payloads, keys, and tokens are not logged. Metrics, when configured, listen on loopback TCP or a mode 0600 Unix socket and speak Prometheus text.
 

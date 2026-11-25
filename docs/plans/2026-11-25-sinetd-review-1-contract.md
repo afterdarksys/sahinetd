@@ -100,9 +100,10 @@ Where:
 What happens: `bind=public` with `wait` and `allow=[10.8.0.0/24]` passes `check` and is open to the internet. `debug` says deny for peers that are in fact served.
 
 Fix, at config load, in `check`, and in the signed table's validation alike:
-- **TCP `wait`** is refused (`wait_allow`) unless the bind is loopback, or `allow` contains `0.0.0.0/0` (and `::/0` for an IPv6 bind). A wait child accepts for itself, so the allow list cannot apply.
+- **TCP `wait`** is refused (`wait_allow`) unless `allow` already admits every peer that can reach the socket: a `/0`, or for a loopback bind a net holding the loopback address. A wait child accepts for itself, so the allow list cannot apply.
 - **UDP exec** must set `idle` (`udp_idle_required`), so a child ends and the parent gates the next peer again.
-- **`debug`** prints `any` for a TCP wait service, and for UDP prints `accept` with the line `first datagram only`.
+- **One rule for both sources.** The rule is in `allowRule`, which config load and `Materialize` (signed tables) share.
+- **`debug` is unchanged.** With the rule in place, its answer for TCP wait is true. Its UDP answer is the first datagram's, as the README states.
 - **README:** a UDP allow list is not authentication (L9).
 
 Tests:
