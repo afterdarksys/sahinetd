@@ -1,0 +1,209 @@
+# sinetd review 1: contract
+
+2026-11-25. Branch `fix/review-1`, from `main` at `a8b29fe`.
+
+This contract fixes what the first adversarial review of `a8b29fe` found, and three integration points raised before that review. The review was read-only and rated the code MEDIUM-HIGH: 2 high, 3 medium, 4 low and 1 info finding.
+
+Each finding is marked (reproduced) when a probe test showed it, or (inferred) when it was read from the code. The reviewer's probe tests are in the session scratchpad (`sinetd-review/internal/serve/probe_test.go`, `race_test.go`). Here they become regression tests that assert, instead of logging.
+
+The usual loop applies: build as local commits, adversarial review, fix, verify (vet, tests, `-race`, no AI attribution), then ask Ryan before any push.
+
+## Status
+
+| Batch | Contents | State |
+| --- | --- | --- |
+| A | H2, M3, M4, M5 (local part), L6 to L9, I10, the untested checks | built on this branch |
+| P | H1, the privilege model, with points 1 and 2 below | **waiting on Ryan's decision** |
+| B | M5 (signed order), with point 3 | cross-repo: sinetd plus systemapi.io `feat/sinetd-listen` |
+
+## Decision for Ryan (blocks batch P)
+
+H1 and point 1 are one decision: how sinetd gets its privileges under sahinit.
+
+Under the shipped unit (`units/sinetd.json`), sinetd runs as uid 65532 and asks sahinit's sandbox for `net_bind_service`. Two things follow from that:
+- sahinit fails a non-root unit that asks for caps (`sandbox_cap`, sahinit `docs/reference/units.md`), so the unit does not start at all.
+- If it did start, uid 65532 has no `CAP_SETUID` or `CAP_SETGID`. No exec child could ever drop to another user, so every child would run as the daemon.
+
+The options:
+- **(a) Ambient caps in sahinit.** sahinit's sandbox gains ambient caps for non-root units, covering `net_bind_service`, `setuid` and `setgid`. That is a sahinit sandbox batch, and it is security work.
+  - Even then, a child that inherited the caps could undo the drop. The child must lose every cap at the drop: clear the ambient set, the bounding set and `keepcaps`.
+- **(b) Ports at or above 1024 only, and no user drop.** Every exec child runs as the daemon uid. This is only safe together with the `drop_required` rule below, which would then refuse every exec service. So (b) means proxy backends only.
+- **(c) Start as root, bind every socket, then drop to 65532.** This needs a privileged pre-phase in sinetd. It also means a reload that adds a port below 1024 needs a restart (`restart_required`).
+
+Recommendation: **(a)**. It keeps sinetd a single unprivileged process with three named caps and no root phase. Whichever option is chosen, these hold:
+- **`drop_required`.** An exec service whose effective uid would equal the daemon's uid is refused at check and at apply.
+- **Paths a child cannot write.** The grant socket, the metrics socket and the pid file live where an exec child cannot write: a root-owned directory, or one owned by the daemon with no write for the child's uid. `/run/sinetd` stays `0750 root:sinetd` with files the daemon creates, and children never run as the daemon.
+- **Private keys.** TLS private keys are readable only by the daemon (L8).
+
+## Findings and fixes
+
+### H1 (inferred): exec children run as the daemon. Batch P.
+
+Where: `units/sinetd.json:9-14`, `serve/cred_linux.go:18-26`, `serve/grant.go:78`, `serve/serve.go:949`.
+
+What a compromised child can reach today:
+- every TLS private key: `perm.go:37-43` only rejects write bits;
+- the grant socket:
+  - the peer-uid check accepts the daemon uid;
+  - the child can rename `grant.sock` and bind its own, then relay, withhold or reorder grants and forge `ok:true` receipts;
+  - the agent's `--listen-uid` pin still matches, because the uid is the same;
+- every `unix:` service;
+- signals to the daemon (SIGKILL also clears the nonce cache);
+- the pid file and the upstream sockets.
+
+Fix, after the decision:
+- the privilege model above;
+- `drop_required`;
+- the grant, metrics and pid paths move out of the child's reach;
+- the unit file matches the chosen option.
+
+Tests:
+- an exec service with uid equal to the daemon's is `drop_required` at `check`, at `run` and at a signed table apply;
+- a child cannot open the grant socket's directory for writing;
+- on Linux, a child that was dropped has empty ambient, permitted and effective sets.
+
+### H2 (reproduced: 31 of 600 children): TLS socketpair fds leak into concurrent forks
+
+Where: `serve/exec.go:274-279`. The TLS exec socketpair is created without CLOEXEC, and CLOEXEC is set afterwards without `syscall.ForkLock`. A fork in between inherits both plaintext ends of another client's TLS session.
+
+Fix:
+- **Linux:** `unix.Socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0)`.
+- **Other systems:** hold `syscall.ForkLock.RLock()` around the socketpair call and both `CloseOnExec` calls.
+
+Test: the reviewer's `TestProbeTLSSocketpairLeak`, asserting that every child sees exactly its own fd set (fds 0 to 2, plus the runtime's own fds where the platform has them). It runs on Linux.
+
+### M3 (reproduced): one accept error ends a loop for good
+
+Where:
+- `serve/serve.go:923-933`, the service accept loop;
+- `serve/grant.go:46-52`, the grant loop;
+- `serve/serve.go:1035-1038`, the metrics server.
+
+What happens: an `EMFILE`, `ENFILE` or `ENOBUFS` from accept ends the loop while the socket stays bound. If the grant loop dies, fleet listeners lapse within 300 s and never reopen, and the process stays up. The metrics server has no `IdleTimeout` and no connection cap.
+
+Fix:
+- **Accept loops:** a non-timeout, non-closed accept error is logged as a counter, then the loop backs off (5 ms doubling to 1 s, reset on success) and continues. Only `net.ErrClosed` or a done ctx ends a loop.
+- **Metrics:** the server gets `ReadHeaderTimeout` 5 s, `IdleTimeout` 30 s, `MaxHeaderBytes` 8 KiB, and a listener limited to 16 concurrent connections.
+
+Tests:
+- the reviewer's `TestProbeAcceptEMFILE`, asserting that the service answers after the fd pressure clears;
+- the same for the grant loop, through a fake listener that returns `EMFILE` once;
+- metrics refuses a 17th concurrent connection.
+
+### M4 (reproduced): wait services ignore the allow list
+
+Where:
+- `serve/exec.go:25-65`: TCP wait only checks that `Nets` is non-empty;
+- `exec.go:150-167`: UDP checks only the first peeked datagram;
+- `lease/table.go`: signed tables accept `wait=1`.
+
+What happens: `bind=public` with `wait` and `allow=[10.8.0.0/24]` passes `check` and is open to the internet. `debug` says deny for peers that are in fact served.
+
+Fix, at config load, in `check`, and in the signed table's validation alike:
+- **TCP `wait`** is refused (`wait_allow`) unless the bind is loopback, or `allow` contains `0.0.0.0/0` (and `::/0` for an IPv6 bind). A wait child accepts for itself, so the allow list cannot apply.
+- **UDP exec** must set `idle` (`udp_idle_required`), so a child ends and the parent gates the next peer again.
+- **`debug`** prints `any` for a TCP wait service, and for UDP prints `accept` with the line `first datagram only`.
+- **README:** a UDP allow list is not authentication (L9).
+
+Tests:
+- the reviewer's `TestProbeWaitIgnoresAllow` becomes a config refusal test;
+- the table parser refuses the same rows;
+- `debug` output for both kinds.
+
+### M5 (reproduced): lease order is not enforced. Local part in batch A, signed part in batch B.
+
+Where: `serve/serve.go:573-596`, `lease/lease.go:186-218`.
+
+What happens:
+- an earlier-issued lease delivered later is accepted, and rolls the table back;
+- a same-table renewal with a shorter expiry shortens the deadline;
+- the nonce cache is memory-only, so after a restart everything signed in the last 300 s replays.
+
+**Batch A (local):**
+- The daemon keeps a high-water `expires_unix` and the nonces seen, until each expires, in `/run/sinetd/lease-state`. It writes the file to a temp file, fsyncs, renames, and fsyncs the directory.
+- A lease whose `expires_unix` is below the high-water mark is refused `lease_stale`. A same-table renewal never lowers the deadline.
+- After a restart the file is read first. A file that is missing or unreadable means the daemon waits out the 300 s window before applying any fleet lease (`lease_state_cold`). It never accepts silently.
+
+Tests: the reviewer's `TestProbeRollback` and `TestProbeRenewShortens` assert refusal and a deadline that is never lowered. A restart test replays a lease and sees it refused.
+
+**Batch B (signed):** the canonical lease gains a signed `issued_unix` and a per-host monotonic `seq` issued by the control plane. sinetd refuses a `seq` at or below its high-water mark. This changes the listen vector in both repositories and is built on systemapi.io `feat/sinetd-listen` (point 3) together with sinetd.
+
+### L6 (reproduced): sahinit's ready fd leaks into every exec child
+
+Where: `serve/ready.go:23-24`.
+
+Fix: write the ready byte, then close the fd. If it must stay open, set CLOEXEC before the first child can fork.
+
+Test: the reviewer's `TestProbeReadyFDLeak`, asserting the fd is absent from the child.
+
+### L7 (inferred): reload trusts the pid file, and WritePID follows symlinks
+
+Where: `cmd/sinetd/main.go:182-192`, `serve/serve.go:662-671`.
+
+Fix:
+- **WritePID** writes a temp file with `O_CREAT|O_EXCL|O_NOFOLLOW` 0644, then renames it into place.
+- **reload** opens the pid file `O_NOFOLLOW` and requires a regular file owned by root or the effective uid. On Linux, `/proc/<pid>/exe` must be the running sinetd binary (compared by `os.SameFile` with `/proc/self/exe`), otherwise `pid_mismatch`.
+
+Tests: a symlinked pid file is refused, and a pid that is not sinetd is refused (Linux).
+
+### L8 (inferred): world-readable private keys are accepted
+
+Where: `config/perm.go:37`.
+
+Fix: a private key with `mode&0o044 != 0` is refused (`key_perm`). Certificates and CAs keep the current rule.
+
+Test: modes 0644 and 0640 are refused for a key, and 0600 is accepted.
+
+### L9 (inferred): UDP allow lists rest on a spoofable source address, and every datagram is logged
+
+Where: `serve/proxy.go:52-59`, `exec.go:150-156`, `log.go:69`.
+
+Fix:
+- decision log lines for UDP denials are rate-limited per service: the first is logged, then at most one line a second with a count;
+- the README says a UDP allow list is not authentication.
+
+Test: 1000 denied datagrams produce a bounded number of log lines.
+
+### I10: signed rows may carry uid 0 and any absolute command
+
+Where: `lease/table.go:401,494`, `config/fleet.go:55`.
+
+Fix:
+- `Materialize` refuses uid 0 and gid 0 (`root_refused`).
+- A fleet row's command must live under `/usr` (the README's production rule), otherwise `command_path`.
+
+Test: rows with uid 0, gid 0 and `/bin/sh` are refused.
+
+### Untested checks: each gets a test that fails when the check is removed
+
+| Check | Where |
+| --- | --- |
+| socket-level peer uid in `oneGrant` | `grant.go:78` |
+| fleet cert, key and CA hash pinning | `fleet.go:153` |
+| `DisallowUnknownFields` on grant frames | |
+| the `unix`+`wait` rejection | |
+| a public bind needs an allow list (table rule) | |
+| the `../` check in `underRoot` | |
+| `RequireAndVerifyClientCert` | `tls.go:36` |
+
+## Integration points (raised before the review)
+
+1. **Caps under sahinit.** This is the decision above, and it is folded into batch P.
+2. **The README overstates reload.** README:88 says "sahinit has no reload operation". sahinit has `ctl reload`, but it runs only a sash unit's `reload` entry, so it cannot reload this exec unit. Fix the line: "sahinit's `ctl reload` applies only to sash units; reload sinetd with `sinetd reload` (SIGHUP)." Batch A.
+3. **The control-plane side is not lined up to merge.** The server and agent side (`docs/sah-listen.md`, signed table delivery) was local commit `16beacf` on Ryan's `sash-jobs-contract`. It is now lifted onto systemapi.io `feat/sinetd-listen`, off `origin/main` at `713027a`, in `/Users/ryan/development/systemapi.io-sinetd`.
+   - The conflicts were unions: the `listen` action beside `recording_read`, both imports in `router.js`, the listen test in `package.json`, `listenConfigured` and both tests in `capabilities_test.go`, and the listen flags beside `--wauth`/`--secsvc-socket`.
+   - It needs its own review, which covers the agent's `--listen-uid` pin and receipt handling (the review could not check these) and batch B.
+   - When it merges, `docs/sah-suite.md`'s "Wired join" gains the listen delivery in the same change.
+
+## Threats
+
+What this contract adds to sinetd's threat notes:
+- a compromised exec child: H1, L6, L8;
+- a concurrent client's plaintext: H2;
+- local fd exhaustion as a permanent outage: M3;
+- an allow list that does not apply: M4, L9;
+- lease replay and rollback: M5;
+- a planted pid file: L7;
+- a signed table that asks for root: I10.
+
+Not covered: a compromised control plane signing a hostile table. The table rules (I10, M4) bound what such a table can ask for.
