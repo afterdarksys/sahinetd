@@ -271,12 +271,10 @@ func (s *Server) runChild(ctx context.Context, svc config.Service, stdin *os.Fil
 }
 
 func (s *Server) execTLS(ctx context.Context, v view, client net.Conn, peer, local string) error {
-	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	fds, err := streamPair()
 	if err != nil {
 		return err
 	}
-	unix.CloseOnExec(fds[0])
-	unix.CloseOnExec(fds[1])
 	parent := &fileConn{f: os.NewFile(uintptr(fds[0]), "tls-parent"), fd: fds[0]}
 	child := os.NewFile(uintptr(fds[1]), "tls-child")
 	errc := make(chan error, 1)
