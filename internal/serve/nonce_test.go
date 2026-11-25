@@ -180,6 +180,42 @@ func TestNonceColdStart(t *testing.T) {
 	}
 }
 
+// Recheck 3: once a cold daemon has written the state file it stays warm.
+// If the wall clock then steps back below the floor, a lease consumed
+// after the step is still written, so a restart (valid file, warm) refuses
+// its replay; and a lease at or below the floor is still cold.
+func TestNonceWarmLatchSurvivesClockStepBack(t *testing.T) {
+	dir := t.TempDir()
+	nf := nonceFixture(t, filepath.Join(dir, "nonces"))
+	start := nf.clock.Load()
+	a := nf.start(t)
+	nf.clock.Store(start + 301)
+	if err := a.ApplyGrant(os.Getuid(), nf.frameExp(t, strings.Repeat("1", 32), start+331)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(nf.cfg.NonceFile); err != nil {
+		t.Fatalf("not written once past the floor: %v", err)
+	}
+	nf.clock.Store(start + 250)
+	if err := a.ApplyGrant(os.Getuid(), nf.frameExp(t, strings.Repeat("3", 32), start+300)); code(err) != "lease_state_cold" {
+		t.Fatalf("a lease at the floor after the step back: %v", err)
+	}
+	l2 := nf.frameExp(t, strings.Repeat("2", 32), start+550)
+	if err := a.ApplyGrant(os.Getuid(), l2); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(nf.cfg.NonceFile)
+	if err != nil || !strings.Contains(string(body), strings.Repeat("2", 32)) {
+		t.Fatalf("the lease after the step back was not written: %q %v", body, err)
+	}
+	a.Close()
+	nf.clock.Store(start + 252)
+	b := nf.start(t)
+	if err := b.ApplyGrant(os.Getuid(), l2); code(err) != "replay" {
+		t.Fatalf("replay after the restart: %v", err)
+	}
+}
+
 // Recheck 2, item 4: crash-left .nonces-* temp files beside nonce_file are
 // removed at start; a symlink or directory with that prefix, the files it
 // would point to, and other names are left alone.

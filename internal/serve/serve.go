@@ -50,7 +50,11 @@ type Server struct {
 	// cold: a lease expiring at or before it is refused (see loadNonces).
 	nonceFile string
 	coldFloor int64
-	denies    denyLog
+	// warm latches once the state file has been written: from then on
+	// every consumed nonce is written, even if the clock steps back below
+	// coldFloor.
+	warm   bool
+	denies denyLog
 
 	applyMu sync.Mutex
 	mu      sync.Mutex
@@ -582,7 +586,7 @@ func (s *Server) applyGrantLocked(uid int, frame []byte) error {
 		return errors.New("expired")
 	}
 	s.mu.Lock()
-	coldFloor, nonceFile := s.coldFloor, s.nonceFile
+	coldFloor, nonceFile, warm := s.coldFloor, s.nonceFile, s.warm
 	s.mu.Unlock()
 	// Cold: an earlier instance may have consumed this lease, unless it
 	// expires after coldFloor (loadNonces). Refused before the nonce is
@@ -607,14 +611,22 @@ func (s *Server) applyGrantLocked(uid int, frame []byte) error {
 	// file is left missing or malformed and the nonce stays in memory: a
 	// restart is then cold again with a later floor, which covers every
 	// lease this instance consumed. Once now reaches coldFloor every lease
-	// an earlier instance consumed has expired, so the full set is written.
-	// coldFloor stays set: from then on every lease at or below it is
-	// already refused as expired.
-	if coldFloor == 0 || s.now().Unix() >= coldFloor {
+	// an earlier instance consumed has expired, so the full set is written,
+	// and the warm latch keeps every later nonce written: if the clock then
+	// stepped back below coldFloor and writes stopped, a restart would find
+	// a valid file missing those nonces and start warm. coldFloor itself
+	// stays set, so a lease at or below it is still refused after such a
+	// step.
+	if coldFloor == 0 || warm || s.now().Unix() >= coldFloor {
 		if err := writeNonceState(nonceFile, state); err != nil {
 			err = fmt.Errorf("lease_state: %w", err)
 			s.grantLog(err)
 			return err
+		}
+		if !warm {
+			s.mu.Lock()
+			s.warm = true
+			s.mu.Unlock()
 		}
 	}
 	rows, err := lease.Parse(payload)
