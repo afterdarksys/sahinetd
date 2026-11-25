@@ -15,6 +15,7 @@ The usual loop applies: build as local commits, adversarial review, fix, verify 
 | A | H2, M3, M4, L6 to L9, I10, the untested checks | built on this branch |
 | P | H1, the privilege model, with points 1 and 2 below | **waiting on Ryan's decision** |
 | B | M5 (signed order and restart replay), with point 3 | cross-repo: sinetd plus systemapi.io `feat/sinetd-listen` |
+| A, recheck | R1 to R4, the nonce hardening (H), the smaller notes | built on this branch |
 
 ## Decision for Ryan (blocks batch P)
 
@@ -281,6 +282,14 @@ Not covered: a writer with the daemon's uid (an exec child, until batch P) can t
 Tests:
 - `lease/nonces_test.go`: the state round-trips and a restored nonce is replay; pruning at the skew margin, on write and on load; 18 malformed texts are `lease_state_bad` and load nothing; 4097 lines are refused; the cap is `lease_state_full`, the refused nonce is usable once room frees, and the fullest state fits `MaxNonceState` and loads.
 - `serve/nonce_test.go`: a lease applied, the daemon restarted, the same lease is replay and opens nothing, a fresh one applies, and the file is 0600; a missing, malformed, group- or other-writable, or symlinked file is cold, writes nothing, stays cold across a restart, ends exactly 300 s after start, and then writes the nonce; a nonce that cannot be written refuses its lease and opens nothing; a changed `nonce_file` on reload is `restart_required`.
+
+### Smaller recheck notes
+
+- **The refusal limiter lost its count when a flood stopped.** Fixed: the sweep loop (every 200 ms) logs a `decision=suppressed` line with the count for any service whose last refusal line is at least a second old, and that line counts as the service's line. `TestDenyLogFlushesStoppedFlood`.
+- **TCP wait with TLS was `wait_allow`.** Decided under R3: allowed again, since that path gates every connection.
+- **`reload` is `pid_mismatch` after the binary is replaced by rename.** Declined, documented in the README. Comparing device and inode is what `os.SameFile` already does; the running daemon's executable is the old, unlinked inode, and no check can tell an upgrade from a different program without trusting a path. A reload would not load the new code either: restart the unit.
+- **No macOS test for the `ForkLock` path in `pair_other.go`.** Added `TestStreamPairUnderForkLock` (non-Linux): with the fork lock held for writing, `streamPair` does not return, and once released both ends are close-on-exec.
+- Not changed, noted: `TestTLSExecSocketpairDoesNotLeak` (Linux, from H2) dials with `InsecureSkipVerify` against its self-signed test certificate, which SECURITY-RULES rule 5 forbids even in tests. It should pin the test CA, as `TestTLS` does.
 
 ## Integration points (raised before the review)
 
