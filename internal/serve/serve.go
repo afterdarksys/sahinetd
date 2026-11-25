@@ -26,6 +26,7 @@ import (
 	"github.com/afterdarksys/sinetd/internal/lease"
 	"github.com/afterdarksys/sinetd/internal/metrics"
 	"github.com/afterdarksys/sinetd/internal/policy"
+	"golang.org/x/sys/unix"
 )
 
 // Threats: a peer is denied unless it matches an allow CIDR, and an empty
@@ -759,6 +760,7 @@ func WritePID(path string, pid int) error {
 // lease is accepted about a second after start; a shorter one waits.
 func (s *Server) loadNonces(path string) {
 	now := s.now()
+	s.removeStaleTemps(path)
 	body, err := config.ReadTrusted(path, lease.MaxNonceState)
 	if err == nil {
 		err = s.nonces.LoadState(body, now)
@@ -775,6 +777,52 @@ func (s *Server) loadNonces(path string) {
 			reason = "missing"
 		}
 		s.logger().Info("nonces", "decision", "lease_state_cold", "reason", reason, "floor", now.Unix()+int64(lease.MaxTTL.Seconds()))
+	}
+}
+
+// maxTempScan bounds the directory entries removeStaleTemps reads.
+const maxTempScan = 256
+
+// removeStaleTemps deletes .nonces-* temp files a crashed writeNonceState
+// left beside path, so they cannot pile up on the state filesystem. It reads
+// at most maxTempScan entries of that one directory, opened with
+// O_NOFOLLOW, and unlinks only regular files this uid owns, relative to the
+// directory fd: a symlink or directory with the prefix is left alone, and
+// nothing outside the directory is touched.
+func (s *Server) removeStaleTemps(path string) {
+	fd, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if !errors.Is(err, unix.ENOENT) {
+			s.logCode("nonces", err)
+		}
+		return
+	}
+	d := os.NewFile(uintptr(fd), filepath.Dir(path))
+	defer d.Close()
+	names, err := d.Readdirnames(maxTempScan)
+	if err != nil && !errors.Is(err, io.EOF) {
+		s.logCode("nonces", err)
+	}
+	removed := 0
+	for _, name := range names {
+		if !strings.HasPrefix(name, ".nonces-") {
+			continue
+		}
+		var st unix.Stat_t
+		if unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil {
+			continue
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != uint32(os.Geteuid()) {
+			continue
+		}
+		if err := unix.Unlinkat(fd, name, 0); err != nil {
+			s.logCode("nonces", err)
+			continue
+		}
+		removed++
+	}
+	if removed > 0 {
+		s.logger().Info("nonces", "decision", "stale_temps_removed", "count", removed)
 	}
 }
 

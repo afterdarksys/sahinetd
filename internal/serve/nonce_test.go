@@ -180,6 +180,55 @@ func TestNonceColdStart(t *testing.T) {
 	}
 }
 
+// Recheck 2, item 4: crash-left .nonces-* temp files beside nonce_file are
+// removed at start; a symlink or directory with that prefix, the files it
+// would point to, and other names are left alone.
+func TestNonceStaleTempsRemoved(t *testing.T) {
+	dir := t.TempDir()
+	path := warmNonces(t, dir)
+	outside := filepath.Join(t.TempDir(), "victim")
+	writeMode(t, outside, []byte("keep"), 0o600)
+	for _, n := range []string{".nonces-1", ".nonces-abc"} {
+		writeMode(t, filepath.Join(dir, n), []byte("x"), 0o600)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, ".nonces-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, ".nonces-dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeMode(t, filepath.Join(dir, "other"), []byte("x"), 0o600)
+	nf := nonceFixture(t, path)
+	nf.start(t)
+	for n, want := range map[string]bool{".nonces-1": false, ".nonces-abc": false, ".nonces-link": true, ".nonces-dir": true, "other": true, "nonces": true} {
+		if _, err := os.Lstat(filepath.Join(dir, n)); (err == nil) != want {
+			t.Errorf("%s: present=%v, want %v", n, err == nil, want)
+		}
+	}
+	if b, err := os.ReadFile(outside); err != nil || string(b) != "keep" {
+		t.Fatalf("symlink target touched: %q %v", b, err)
+	}
+}
+
+// Recheck 2, item 4: the scan reads at most maxTempScan entries.
+func TestNonceStaleTempsBounded(t *testing.T) {
+	dir := t.TempDir()
+	path := warmNonces(t, dir)
+	extra := 64
+	for i := 0; i < maxTempScan+extra; i++ {
+		writeMode(t, filepath.Join(dir, fmt.Sprintf(".nonces-%d", i)), nil, 0o600)
+	}
+	nf := nonceFixture(t, path)
+	nf.start(t)
+	left, err := filepath.Glob(filepath.Join(dir, ".nonces-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) < extra || len(left) == maxTempScan+extra {
+		t.Fatalf("%d of %d left", len(left), maxTempScan+extra)
+	}
+}
+
 // Hardening: when the nonce cannot be written the lease is refused
 // (lease_state) and opens nothing.
 func TestNonceWriteFailureRefuses(t *testing.T) {
