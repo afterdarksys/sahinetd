@@ -5,8 +5,8 @@
 // 300s cap, a nonce replayed inside the cache window, and a v2 (intent) lease
 // presented to this v1 verifier. Verification rejects tampered, expired,
 // oversized, wrong-key, wrong-host, wrong-action, and replayed input.
-// The nonce cache is memory only and does not survive a restart (the TTL cap
-// is 300s). A control public key that changes after the first pin is
+// Consumed nonces are kept with their expiry for the caller to persist
+// (nonces.go), so a restart does not reopen replay. A control public key that changes after the first pin is
 // control_pubkey_changed. This package does not dial, bind, or spawn.
 package lease
 
@@ -20,7 +20,6 @@ import (
 	"errors"
 	"regexp"
 	"strconv"
-	"sync"
 	"time"
 )
 
@@ -181,38 +180,4 @@ func Pin(existing ed25519.PublicKey, b64 string) (ed25519.PublicKey, string, err
 	key := ed25519.PublicKey(append([]byte(nil), raw...))
 	sum := sha256.Sum256(raw)
 	return key, hex.EncodeToString(sum[:]), nil
-}
-
-// Nonces remembers consumed nonces for NonceTTL.
-type Nonces struct {
-	mu   sync.Mutex
-	seen map[string]time.Time
-}
-
-// NewNonces returns an empty cache.
-func NewNonces() *Nonces {
-	return &Nonces{seen: map[string]time.Time{}}
-}
-
-// Remember returns replay if nonce was already consumed and not yet expired.
-func (n *Nonces) Remember(nonce string, now time.Time) error {
-	if n == nil {
-		return errors.New("replay")
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.seen == nil {
-		n.seen = map[string]time.Time{}
-	}
-	cutoff := now.Add(-NonceTTL)
-	for k, seen := range n.seen {
-		if seen.Before(cutoff) {
-			delete(n.seen, k)
-		}
-	}
-	if _, ok := n.seen[nonce]; ok {
-		return errors.New("replay")
-	}
-	n.seen[nonce] = now
-	return nil
 }

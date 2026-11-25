@@ -45,7 +45,10 @@ type Server struct {
 	metrics *metrics.Reg
 	pinned  ed25519.PublicKey
 	nonces  *lease.Nonces
-	denies  denyLog
+	// nonceFile persists nonces; until coldUntil every lease is refused.
+	nonceFile string
+	coldUntil time.Time
+	denies    denyLog
 
 	applyMu sync.Mutex
 	mu      sync.Mutex
@@ -287,6 +290,11 @@ func (s *Server) Start(ctx context.Context) error {
 		s.Close()
 		return err
 	}
+	if file.NonceFile == "" {
+		s.Close()
+		return errors.New("bad_path: nonce_file")
+	}
+	s.loadNonces(file.NonceFile)
 	s.mu.Lock()
 	s.pinned = key
 	s.mu.Unlock()
@@ -396,6 +404,9 @@ func (s *Server) Reload() error {
 	}
 	if err := f.CheckRunAs(); err != nil {
 		return err
+	}
+	if old != nil && f.Source == "fleet" && f.NonceFile != old.NonceFile {
+		return errors.New("restart_required")
 	}
 	if f.ControlPub != "" {
 		key, fp, err := s.readPin(f.ControlPub, pinned)
@@ -559,12 +570,28 @@ func (s *Server) applyGrantLocked(uid int, frame []byte) error {
 	if l.ExpiresUnix <= s.now().Unix() {
 		return errors.New("expired")
 	}
-	if s.nonces == nil {
+	s.mu.Lock()
+	coldUntil, nonceFile := s.coldUntil, s.nonceFile
+	s.mu.Unlock()
+	if s.now().Before(coldUntil) {
+		err := errors.New("lease_state_cold")
+		s.grantLog(err)
+		return err
+	}
+	if s.nonces == nil || nonceFile == "" {
 		err := errors.New("replay")
 		s.grantLog(err)
 		return err
 	}
-	if err := s.nonces.Remember(l.NonceHex, s.now()); err != nil {
+	state, err := s.nonces.Consume(l.NonceHex, l.ExpiresUnix, s.now())
+	if err != nil {
+		s.grantLog(err)
+		return err
+	}
+	// The nonce is on disk before the lease takes effect, so a restart
+	// cannot replay it. A failed write refuses the lease.
+	if err := writeNonceState(nonceFile, state); err != nil {
+		err = fmt.Errorf("lease_state: %w", err)
 		s.grantLog(err)
 		return err
 	}
@@ -692,6 +719,58 @@ func WritePID(path string, pid int) error {
 		return err
 	}
 	return nil
+}
+
+// loadNonces restores the nonces an earlier instance consumed. A missing,
+// unreadable or malformed file makes this instance cold: it refuses every
+// lease (lease_state_cold) until MaxTTL has passed since start, by when
+// every lease an earlier instance could have consumed has expired. A cold
+// instance writes no file, so a restart while cold stays cold.
+func (s *Server) loadNonces(path string) {
+	now := s.now()
+	body, err := config.ReadTrusted(path, lease.MaxNonceState)
+	if err == nil {
+		err = s.nonces.LoadState(body, now)
+	}
+	s.mu.Lock()
+	s.nonceFile = path
+	if err != nil {
+		s.coldUntil = now.Add(lease.MaxTTL)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		reason := Code(err)
+		if errors.Is(err, os.ErrNotExist) {
+			reason = "missing"
+		}
+		s.logger().Info("nonces", "decision", "lease_state_cold", "reason", reason, "until", now.Add(lease.MaxTTL).Unix())
+	}
+}
+
+// writeNonceState replaces path with body: a fresh 0600 temp file in the
+// same directory, written and fsynced, renamed into place, then the
+// directory fsynced, so a crash leaves the old file or the new one.
+func writeNonceState(path string, body []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".nonces-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	_, werr := tmp.Write(body)
+	cerr := tmp.Chmod(0o600)
+	serr := tmp.Sync()
+	if err := errors.Join(werr, cerr, serr, tmp.Close()); err != nil {
+		return errors.Join(err, os.Remove(name))
+	}
+	if err := os.Rename(name, path); err != nil {
+		return errors.Join(err, os.Remove(name))
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
 }
 
 func (s *Server) applyServices(svcs []config.Service) error {

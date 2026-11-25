@@ -124,7 +124,7 @@ What happens:
 
 **Batch B:**
 - The canonical lease gains a per-host monotonic `seq` issued by the control plane, signed with the rest. sinetd refuses a `seq` at or below its high-water mark (`lease_stale`).
-- The high-water mark is persisted in the daemon's state file (temp file, fsync, rename, directory fsync). A missing or unreadable file means the daemon waits out the 300 s lease window before it applies any fleet lease (`lease_state_cold`). That closes restart replay without persisting nonces.
+- The high-water mark is persisted in the daemon's state file (temp file, fsync, rename, directory fsync). A missing or unreadable file means the daemon waits out the 300 s lease window before it applies any fleet lease (`lease_state_cold`). Restart replay itself is already closed by the persisted nonces (H below); batch B adds the order.
 - This changes the listen vector in both repositories. It is built on systemapi.io `feat/sinetd-listen` (point 3) together with sinetd. The state file's location depends on the H1 decision, which settles where a child cannot write.
 
 Tests: the reviewer's `TestProbeRollback` and `TestProbeRenewShortens` assert refusal. A restart test replays a lease and sees it refused.
@@ -261,6 +261,26 @@ Tests:
 - `TestMetricsScraperOutlastsIdleHolders`: 16 idle connections hold every slot; a scrape with a short client timeout fails (N6, the cap), a scrape that waits is answered once the idle connections time out, and the server has closed every idle connection (`ReadTimeout`).
 - `TestMetricsServerLimits`: the response says `Connection: close`, a 32 KiB header is 431 (N6c), and the server's read, write and header limits are the configured ones. No test drives `WriteTimeout` itself: the metrics page fits in a socket buffer, so a client that never reads cannot stall the write.
 - `TestCapListener`: a connection over the cap is neither accepted nor closed until a slot frees, then it is the one accepted.
+
+### H (hardening): consumed nonces survive a restart
+
+The nonce cache was memory only, so a restarted daemon accepted any lease signed in the last 300 s again. This closes that replay. It does not order leases: a stale lease with an unused nonce is still accepted until batch B's signed `seq`, and no expiry high-water mark is added.
+
+What it does (`lease/nonces.go`, `serve.loadNonces`, `serve.writeNonceState`):
+- **Where.** `[daemon] nonce_file`, default `/run/sinetd/nonces`. Where daemon state lives is undecided until batch P, so the path is a config field and its default moves with that decision. Changing it on reload is `restart_required`.
+- **What.** Each consumed nonce with its lease's expiry: a `sinetd-nonces/1` header, then one `<32 hex> <expiry>` line per nonce, sorted.
+- **When.** After the lease verifies and is not expired, and before it is parsed or applied, the nonce is consumed and the whole set is written: a fresh 0600 temp file in the same directory, fsync, rename over `nonce_file`, directory fsync. A failed write refuses the lease (`lease_state`), and the lease opens nothing.
+- **Pruning.** A nonce whose lease expired more than the 30 s verifier skew ago is dropped, at load and at each write. The daemon refuses a lease at or past its expiry, so a pruned nonce can never apply again; the margin covers a small backward clock step.
+- **Bounds.** At most 4096 unexpired nonces (`lease_state_full` past that, and the nonce is not consumed). That is more than 13 leases a second for 300 s; a control plane that signs faster is not one sinetd serves. The file is at most about 212 KiB.
+- **Strict parse.** The file is read with `ReadTrusted` (no symlink, owner root or the daemon, not group- or other-writable). A wrong header, a malformed, empty or duplicate line, no final newline, too many lines, or an expiry later than now plus 330 s is `lease_state_bad`, and nothing is loaded.
+
+**Decision: a missing or unreadable file is fail-closed.** The daemon starts cold and refuses every lease (`lease_state_cold`) until 300 s (the maximum lease lifetime) have passed since its start, measured on the same wall clock as lease expiry. Every lease an earlier instance consumed was signed for at most 300 s past its use, which came before this start, so by then each has expired and would be refused anyway. A cold daemon writes no file, so a restart while cold stays cold. The cost: after every reboot (`/run` is a tmpfs) and after any file loss, fleet listeners open 300 s late, and `source = "local"` is the path through that window, as for a lapsed lease. The alternative, treating a missing file as empty, would reopen exactly the replay this closes whenever the file is lost, so it was not taken. No legitimate lease is ever judged a replay: a lease refused as cold is refused for its timing, and the control plane's next lease applies once the window ends.
+
+Not covered: a writer with the daemon's uid (an exec child, until batch P) can truncate the file and replay; deleting it only makes the daemon cold.
+
+Tests:
+- `lease/nonces_test.go`: the state round-trips and a restored nonce is replay; pruning at the skew margin, on write and on load; 18 malformed texts are `lease_state_bad` and load nothing; 4097 lines are refused; the cap is `lease_state_full`, the refused nonce is usable once room frees, and the fullest state fits `MaxNonceState` and loads.
+- `serve/nonce_test.go`: a lease applied, the daemon restarted, the same lease is replay and opens nothing, a fresh one applies, and the file is 0600; a missing, malformed, group- or other-writable, or symlinked file is cold, writes nothing, stays cold across a restart, ends exactly 300 s after start, and then writes the nonce; a nonce that cannot be written refuses its lease and opens nothing; a changed `nonce_file` on reload is `restart_required`.
 
 ## Integration points (raised before the review)
 

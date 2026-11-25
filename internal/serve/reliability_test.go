@@ -28,7 +28,7 @@ func fleetFixture(t *testing.T) (*Server, ed25519.PrivateKey, string, string) {
 	writeMode(t, key, []byte(base64.StdEncoding.EncodeToString(pub)), 0600)
 	path := filepath.Join(dir, "config.toml")
 	sock := shortSock(t, "reliability")
-	body := fmt.Sprintf("version=\"sinetd/1\"\n[daemon]\nsource=\"fleet\"\nhost_id=\"host-1\"\ncontrol_pub_file=%q\ngrant_socket=%q\n", key, sock)
+	body := fmt.Sprintf("version=\"sinetd/1\"\n[daemon]\nsource=\"fleet\"\nhost_id=\"host-1\"\ncontrol_pub_file=%q\ngrant_socket=%q\nnonce_file=%q\n", key, sock, warmNonces(t, dir))
 	writeMode(t, path, []byte(body), 0600)
 	f, err := config.Load(path)
 	if err != nil {

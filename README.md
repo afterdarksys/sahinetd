@@ -53,6 +53,8 @@ Production exec paths have to live under `/usr`. The sahinit unit's Landlock rea
 
 Grants arrive as one frame on the grant socket. See `docs/listen-lease.md`. A lease lives at most 300 seconds. The same table hash only extends the deadline. A lapsed lease closes the listeners and the process stays up. The next valid lease opens them. `source = "local"` is how the host keeps serving through that window.
 
+Consumed lease nonces are kept in `[daemon] nonce_file` (default `/run/sinetd/nonces`) with their lease's expiry, written by temp file, fsync and rename before the lease takes effect, so a lease cannot be replayed after a restart. A daemon that starts without a readable, well-formed file refuses every lease for 300 seconds (`lease_state_cold`), by when any lease an earlier instance took has expired; `/run` is cleared at boot, so this happens after every reboot. A nonce that cannot be written refuses its lease (`lease_state`). Changing `nonce_file` needs a restart. The path moves when the privilege model (batch P) settles where daemon state lives.
+
 SystemAPI listen delivery is opt-in. Its agent forwards signed grants and reads apply receipts containing the daemon instance, table generation/hash, expiry and listener count. See `docs/listen-lease.md` and the companion SystemAPI `docs/sah-listen.md`.
 
 ## Postgres proxy

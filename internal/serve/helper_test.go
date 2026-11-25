@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 )
@@ -200,4 +201,15 @@ func copyFile(src, dst string) error {
 		return inErr
 	}
 	return outErr
+}
+
+// warmNonces writes an empty nonce state file in dir, so a fleet server
+// starting on it is not cold, and returns its path.
+func warmNonces(t *testing.T, dir string) string {
+	t.Helper()
+	p := filepath.Join(dir, "nonces")
+	if err := os.WriteFile(p, []byte("sinetd-nonces/1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }

@@ -37,7 +37,7 @@ func TestGrantSocketRefusesOtherUID(t *testing.T) {
 	writeMode(t, pubPath, []byte(base64.StdEncoding.EncodeToString(pub)), 0o600)
 	sock := shortSock(t, "grant")
 	cfgPath := filepath.Join(dir, "sinetd.toml")
-	toml := fmt.Sprintf("version = \"sinetd/1\"\n\n[daemon]\nsource = \"fleet\"\nhost_id = \"host-1\"\ncontrol_pub_file = %q\ngrant_socket = %q\nupstream_root = %q\ncert_dir = %q\n", pubPath, sock, dir, dir)
+	toml := fmt.Sprintf("version = \"sinetd/1\"\n\n[daemon]\nsource = \"fleet\"\nhost_id = \"host-1\"\ncontrol_pub_file = %q\ngrant_socket = %q\nupstream_root = %q\ncert_dir = %q\nnonce_file = %q\n", pubPath, sock, dir, dir, warmNonces(t, dir))
 	writeMode(t, cfgPath, []byte(toml), 0o644)
 	f, err := config.Load(cfgPath)
 	if err != nil {

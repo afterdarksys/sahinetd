@@ -53,6 +53,8 @@ type File struct {
 	UpstreamRoot string
 	CertDir      string
 	PIDFile      string
+	// NonceFile holds consumed lease nonces across restarts (fleet).
+	NonceFile string
 	// RunAs is set when the file names run_as, the uid and gid the daemon
 	// runs as. check run as root reads private keys as that identity would,
 	// and run refuses to start as any other.
@@ -127,6 +129,7 @@ type rawDaemon struct {
 	CertDir      string `toml:"cert_dir"`
 	PIDFile      string `toml:"pid_file"`
 	RunAs        string `toml:"run_as"`
+	NonceFile    string `toml:"nonce_file"`
 	Metrics      string `toml:"metrics"`
 }
 
@@ -212,6 +215,7 @@ func parse(body []byte, path string) (*File, error) {
 		UpstreamRoot: raw.Daemon.UpstreamRoot,
 		CertDir:      raw.Daemon.CertDir,
 		PIDFile:      raw.Daemon.PIDFile,
+		NonceFile:    raw.Daemon.NonceFile,
 		Services:     make([]Service, 0, len(raw.Service)),
 	}
 	if f.UpstreamRoot == "" {
@@ -223,6 +227,11 @@ func parse(body []byte, path string) (*File, error) {
 	if f.GrantSocket == "" {
 		f.GrantSocket = "/run/sinetd/grant.sock"
 	}
+	if f.NonceFile == "" {
+		// Daemon state lives in /run/sinetd until batch P decides where a
+		// child cannot write; the default moves with it.
+		f.NonceFile = "/run/sinetd/nonces"
+	}
 	if err := absPath("upstream_root", f.UpstreamRoot); err != nil {
 		return nil, err
 	}
@@ -232,9 +241,13 @@ func parse(body []byte, path string) (*File, error) {
 	if err := absPath("grant_socket", f.GrantSocket); err != nil {
 		return nil, err
 	}
+	if err := absPath("nonce_file", f.NonceFile); err != nil {
+		return nil, err
+	}
 	f.UpstreamRoot = filepath.Clean(f.UpstreamRoot)
 	f.CertDir = filepath.Clean(f.CertDir)
 	f.GrantSocket = filepath.Clean(f.GrantSocket)
+	f.NonceFile = filepath.Clean(f.NonceFile)
 	if f.PIDFile != "" {
 		if err := absPath("pid_file", f.PIDFile); err != nil {
 			return nil, err
