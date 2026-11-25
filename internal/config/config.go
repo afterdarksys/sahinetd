@@ -57,8 +57,11 @@ type File struct {
 	UnixUpstream bool
 	CertDir      string
 	PIDFile      string
-	// NonceFile holds consumed lease nonces across restarts (fleet).
+	// NonceFile is the lease state file (fleet): consumed nonces, the
+	// sequence high-water mark and the v2 latch, across restarts.
 	NonceFile string
+	// RequireSeq refuses a v1 (unsequenced) listen table (seq_required).
+	RequireSeq bool
 	// RunAs is set when the file names run_as, the uid and gid the daemon
 	// runs as. check run as root reads private keys as that identity would,
 	// and run refuses to start as any other.
@@ -141,6 +144,7 @@ type rawDaemon struct {
 	PIDFile      string  `toml:"pid_file"`
 	RunAs        string  `toml:"run_as"`
 	NonceFile    string  `toml:"nonce_file"`
+	RequireSeq   bool    `toml:"require_seq"`
 	Metrics      string  `toml:"metrics"`
 	Lab          bool    `toml:"lab_exec_as_daemon"`
 	SetuidTo     []int64 `toml:"setuid_to"`
@@ -258,6 +262,7 @@ func parseFile(body []byte, path string, dirsOnly bool) (*File, error) {
 		CertDir:      raw.Daemon.CertDir,
 		PIDFile:      raw.Daemon.PIDFile,
 		NonceFile:    raw.Daemon.NonceFile,
+		RequireSeq:   raw.Daemon.RequireSeq,
 		Services:     make([]Service, 0, len(raw.Service)),
 	}
 	f.UpstreamRootSet = f.UpstreamRoot != ""

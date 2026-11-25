@@ -11,24 +11,41 @@ import (
 
 func nonceN(i int) string { return fmt.Sprintf("%032x", i) }
 
+const (
+	testKey  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	testHost = "host-1"
+	// hdr is the metadata of a state with no mark, for testKey and testHost.
+	hdr = "sinetd-state/2\nkey=" + testKey + "\nhost=" + testHost + "\nseq=0\nv2=0\n"
+)
+
+func state(lines []byte) []byte {
+	return lease.EncodeState(lease.State{Key: testKey, Host: testHost}, lines)
+}
+
+func load(n *lease.Nonces, body []byte, now time.Time) error {
+	_, err := n.LoadState(body, now, testKey, testHost)
+	return err
+}
+
 // Hardening: consumed nonces survive a restart through the state text, a
 // restored nonce is replay, and a new one is not.
 func TestNonceStateRoundTrip(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	a := lease.NewNonces()
-	var state []byte
+	var lines []byte
 	for i := 1; i <= 3; i++ {
 		var err error
-		if state, err = a.Consume(nonceN(i), now.Unix()+100, now); err != nil {
+		if lines, err = a.Consume(nonceN(i), now.Unix()+100, now); err != nil {
 			t.Fatal(err)
 		}
 	}
-	want := "sinetd-nonces/1\n" + nonceN(1) + " 1700000100\n" + nonceN(2) + " 1700000100\n" + nonceN(3) + " 1700000100\n"
-	if string(state) != want {
-		t.Fatalf("state %q", state)
+	st := state(lines)
+	want := hdr + nonceN(1) + " 1700000100\n" + nonceN(2) + " 1700000100\n" + nonceN(3) + " 1700000100\n"
+	if string(st) != want {
+		t.Fatalf("state %q", st)
 	}
 	b := lease.NewNonces()
-	if err := b.LoadState(state, now.Add(time.Minute)); err != nil {
+	if err := load(b, st, now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	for i := 1; i <= 3; i++ {
@@ -65,8 +82,8 @@ func TestNonceStatePrunes(t *testing.T) {
 		t.Fatalf("expired nonce kept: %q", state)
 	}
 	m := lease.NewNonces()
-	old := "sinetd-nonces/1\n" + nonceN(9) + " " + fmt.Sprint(now.Unix()-100) + "\n"
-	if err := m.LoadState([]byte(old), now); err != nil {
+	old := hdr + nonceN(9) + " " + fmt.Sprint(now.Unix()-100) + "\n"
+	if err := load(m, []byte(old), now); err != nil {
 		t.Fatal(err)
 	}
 	if state, err = m.Consume(nonceN(8), now.Unix()+10, now); err != nil || strings.Contains(string(state), nonceN(9)) {
@@ -82,26 +99,26 @@ func TestNonceStateStrict(t *testing.T) {
 	line := nonceN(1) + " " + exp + "\n"
 	for name, body := range map[string]string{
 		"no header":          line,
-		"other header":       "sinetd-nonces/2\n" + line,
-		"no final newline":   "sinetd-nonces/1\n" + strings.TrimSuffix(line, "\n"),
-		"empty line":         "sinetd-nonces/1\n\n" + line,
-		"crlf":               "sinetd-nonces/1\n" + strings.TrimSuffix(line, "\n") + "\r\n",
-		"upper hex":          "sinetd-nonces/1\n" + strings.ToUpper(nonceN(10)) + " " + exp + "\n",
-		"short nonce":        "sinetd-nonces/1\n" + nonceN(1)[1:] + " " + exp + "\n",
-		"long nonce":         "sinetd-nonces/1\n0" + nonceN(1) + " " + exp + "\n",
-		"leading zero":       "sinetd-nonces/1\n" + nonceN(1) + " 0" + exp + "\n",
-		"zero expiry":        "sinetd-nonces/1\n" + nonceN(1) + " 0\n",
-		"negative":           "sinetd-nonces/1\n" + nonceN(1) + " -" + exp + "\n",
-		"two spaces":         "sinetd-nonces/1\n" + nonceN(1) + "  " + exp + "\n",
-		"extra field":        "sinetd-nonces/1\n" + nonceN(1) + " " + exp + " x\n",
-		"duplicate":          "sinetd-nonces/1\n" + line + line,
-		"overflow":           "sinetd-nonces/1\n" + nonceN(1) + " 9999999999999999999\n",
-		"beyond any lease":   "sinetd-nonces/1\n" + nonceN(1) + " " + fmt.Sprint(now.Unix()+int64((lease.MaxTTL+lease.Skew).Seconds())+1) + "\n",
-		"trailing bytes":     "sinetd-nonces/1\n" + line + "x",
-		"header only, no nl": "sinetd-nonces/1",
+		"other header":       "sinetd-state/3" + hdr[len("sinetd-state/2"):] + line,
+		"no final newline":   hdr + strings.TrimSuffix(line, "\n"),
+		"empty line":         hdr + "\n" + line,
+		"crlf":               hdr + strings.TrimSuffix(line, "\n") + "\r\n",
+		"upper hex":          hdr + strings.ToUpper(nonceN(10)) + " " + exp + "\n",
+		"short nonce":        hdr + nonceN(1)[1:] + " " + exp + "\n",
+		"long nonce":         hdr + "0" + nonceN(1) + " " + exp + "\n",
+		"leading zero":       hdr + nonceN(1) + " 0" + exp + "\n",
+		"zero expiry":        hdr + nonceN(1) + " 0\n",
+		"negative":           hdr + nonceN(1) + " -" + exp + "\n",
+		"two spaces":         hdr + nonceN(1) + "  " + exp + "\n",
+		"extra field":        hdr + nonceN(1) + " " + exp + " x\n",
+		"duplicate":          hdr + line + line,
+		"overflow":           hdr + nonceN(1) + " 9999999999999999999\n",
+		"beyond any lease":   hdr + nonceN(1) + " " + fmt.Sprint(now.Unix()+int64((lease.MaxTTL+lease.Skew).Seconds())+1) + "\n",
+		"trailing bytes":     hdr + line + "x",
+		"header only, no nl": strings.TrimSuffix(hdr, "\n"),
 	} {
 		n := lease.NewNonces()
-		if err := n.LoadState([]byte(body), now); code(err) != "lease_state_bad" {
+		if err := load(n, []byte(body), now); code(err) != "lease_state_bad" {
 			t.Errorf("%s: %v", name, err)
 			continue
 		}
@@ -110,15 +127,15 @@ func TestNonceStateStrict(t *testing.T) {
 		}
 	}
 	var b strings.Builder
-	b.WriteString("sinetd-nonces/1\n")
+	b.WriteString(hdr)
 	for i := 0; i <= lease.NonceStateMax; i++ {
 		b.WriteString(nonceN(i) + " " + exp + "\n")
 	}
-	if err := lease.NewNonces().LoadState([]byte(b.String()), now); code(err) != "lease_state_bad" {
+	if err := load(lease.NewNonces(), []byte(b.String()), now); code(err) != "lease_state_bad" {
 		t.Errorf("%d entries: %v", lease.NonceStateMax+1, err)
 	}
 	ok := lease.NewNonces()
-	if err := ok.LoadState([]byte("sinetd-nonces/1\n"), now); err != nil {
+	if err := load(ok, []byte(hdr), now); err != nil {
 		t.Errorf("empty state: %v", err)
 	}
 }
@@ -129,21 +146,31 @@ func TestNonceStateStrict(t *testing.T) {
 func TestNonceStateFull(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	n := lease.NewNonces()
-	var state []byte
+	var lines []byte
 	for i := 0; i < lease.NonceStateMax; i++ {
 		exp := now.Unix() + 300
 		if i == 0 {
 			exp = now.Unix() + 1
 		}
 		var err error
-		if state, err = n.Consume(nonceN(i), exp, now); err != nil {
+		if lines, err = n.Consume(nonceN(i), exp, now); err != nil {
 			t.Fatal(i, err)
 		}
 	}
+	// The fullest state: the longest host and the largest mark.
+	long := strings.Repeat("\U0010FFFF", 128)
+	full := lease.EncodeState(lease.State{Key: testKey, Host: long, Seq: lease.MaxSeq, V2: true}, lines)
+	if int64(len(full)) > lease.MaxNonceState {
+		t.Fatalf("full state %d bytes, cap %d", len(full), lease.MaxNonceState)
+	}
+	if _, err := lease.NewNonces().LoadState(full, time.Unix(lease.MaxSeq/1_000_000, 0), testKey, long); err != nil {
+		t.Fatalf("full state does not load: %v", err)
+	}
+	state := state(lines)
 	if int64(len(state)) > lease.MaxNonceState {
 		t.Fatalf("full state %d bytes, cap %d", len(state), lease.MaxNonceState)
 	}
-	if err := lease.NewNonces().LoadState(state, now); err != nil {
+	if err := load(lease.NewNonces(), state, now); err != nil {
 		t.Fatalf("full state does not load: %v", err)
 	}
 	extra := nonceN(lease.NonceStateMax)

@@ -326,7 +326,7 @@ func newPrivFixture(t *testing.T, runMode os.FileMode) *privFixture {
 	writeMode(t, keyGroup, keyPEM, 0o640)
 	chown(t, keyGroup, 0, daemonID, 0o640)
 	nonces := filepath.Join(run, "nonces")
-	writeMode(t, nonces, []byte("sinetd-nonces/1\n"), 0o600)
+	writeState(t, nonces, lease.State{Key: keyFP(pub), Host: "host-1"})
 	chown(t, nonces, daemonID, daemonID, 0o600)
 	fx := &privFixture{base: base, bin: bin, sock: filepath.Join(run, "grant.sock"), priv: priv, port: lowPort(t),
 		logPath: filepath.Join(base, "daemon.log")}

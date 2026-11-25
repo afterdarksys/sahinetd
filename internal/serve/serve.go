@@ -53,7 +53,15 @@ type Server struct {
 	// warm latches once the state file has been written: from then on
 	// every consumed nonce is written, even if the clock steps back below
 	// coldFloor.
-	warm   bool
+	warm bool
+	// hwm is the highest v2 sequence that passed the order check, and v2
+	// latches once a v2 lease has: from then on a v1 lease is stale. Both
+	// are written with the nonces (see applyGrantLocked); a cold start
+	// begins at 0 and false. keyFP is the control key's fingerprint the
+	// state file is bound to.
+	hwm    int64
+	v2     bool
+	keyFP  string
 	denies denyLog
 
 	applyMu sync.Mutex
@@ -76,7 +84,11 @@ type Server struct {
 	pidPath     string
 	metricsPath string
 
+	// tableHash is SHA-256 of the exact signed payload of the lease last
+	// applied or renewed (the receipt's table_sha256); rowsHash is SHA-256
+	// of its v1-equivalent table, which decides "same table".
 	tableHash [32]byte
+	rowsHash  [32]byte
 	hasHash   bool
 	expires   int64
 
@@ -311,7 +323,7 @@ func (s *Server) Start(ctx context.Context) error {
 		s.Close()
 		return err
 	}
-	s.loadNonces(nonceFile)
+	s.loadNonces(nonceFile, fp, file.HostID)
 	s.mu.Lock()
 	s.pinned = key
 	s.mu.Unlock()
@@ -548,6 +560,7 @@ func (s *Server) Sweep() {
 	}
 	s.hasHash = false
 	s.tableHash = [32]byte{}
+	s.rowsHash = [32]byte{}
 	s.expires = 0
 	s.mu.Unlock()
 	if s.metrics != nil {
@@ -572,7 +585,7 @@ func (s *Server) applyGrantLocked(uid int, frame []byte) error {
 	file := s.File
 	pinned := append(ed25519.PublicKey(nil), s.pinned...)
 	hasHash := s.hasHash
-	oldHash := s.tableHash
+	oldRows := s.rowsHash
 	s.mu.Unlock()
 	if file == nil || file.Source != "fleet" {
 		err := errors.New("source_local")
@@ -601,8 +614,24 @@ func (s *Server) applyGrantLocked(uid int, frame []byte) error {
 	if l.ExpiresUnix <= s.now().Unix() {
 		return errors.New("expired")
 	}
+	// The order (batch B): a v2 payload carries a signed seq, tied to the
+	// lease's own expiry. It must be above the high-water mark, and once a
+	// v2 lease has applied a v1 lease is stale. All of it is checked before
+	// the nonce is spent.
+	table, seq, isV2, err := lease.SplitSeq(payload)
+	if err == nil && isV2 && !lease.SeqWindowOK(seq, l.ExpiresUnix) {
+		err = errors.New("bad_seq")
+	}
+	if err == nil && !isV2 && file.RequireSeq {
+		err = errors.New("seq_required")
+	}
+	if err != nil {
+		s.grantLog(err)
+		return err
+	}
 	s.mu.Lock()
 	coldFloor, nonceFile, warm := s.coldFloor, s.nonceFile, s.warm
+	hwm, latched, keyFP := s.hwm, s.v2, s.keyFP
 	s.mu.Unlock()
 	// Cold: an earlier instance may have consumed this lease, unless it
 	// expires after coldFloor (loadNonces). Refused before the nonce is
@@ -612,29 +641,40 @@ func (s *Server) applyGrantLocked(uid int, frame []byte) error {
 		s.grantLog(err)
 		return err
 	}
+	if isV2 && seq <= hwm || !isV2 && latched {
+		err := errors.New("lease_stale")
+		s.grantLog(err)
+		return err
+	}
 	if s.nonces == nil || nonceFile == "" {
 		err := errors.New("replay")
 		s.grantLog(err)
 		return err
 	}
-	state, err := s.nonces.Consume(l.NonceHex, l.ExpiresUnix, s.now())
+	lines, err := s.nonces.Consume(l.NonceHex, l.ExpiresUnix, s.now())
 	if err != nil {
 		s.grantLog(err)
 		return err
 	}
-	// The nonce is on disk before the lease takes effect, so a restart
-	// cannot replay it. A failed write refuses the lease. While cold the
-	// file is left missing or malformed and the nonce stays in memory: a
-	// restart is then cold again with a later floor, which covers every
-	// lease this instance consumed. Once now reaches coldFloor every lease
-	// an earlier instance consumed has expired, so the full set is written,
-	// and the warm latch keeps every later nonce written: if the clock then
-	// stepped back below coldFloor and writes stopped, a restart would find
-	// a valid file missing those nonces and start warm. coldFloor itself
-	// stays set, so a lease at or below it is still refused after such a
-	// step.
+	next := lease.State{Key: keyFP, Host: file.HostID, Seq: hwm, V2: latched}
+	if isV2 {
+		next.Seq, next.V2 = seq, true
+	}
+	// The nonce, the high-water mark and the latch are on disk, in one
+	// file, before the lease takes effect, so a restart can neither replay
+	// it nor apply an older lease. A failed write refuses the lease and
+	// leaves the mark where it was. While cold the file is left missing or
+	// malformed and the nonce and the mark stay in memory: a restart is
+	// then cold again with a later floor, which covers every lease this
+	// instance consumed. Once now reaches coldFloor every lease an earlier
+	// instance consumed has expired, so the full set and the mark are
+	// written, and the warm latch keeps every later one written: if the
+	// clock then stepped back below coldFloor and writes stopped, a restart
+	// would find a valid file missing those nonces and start warm.
+	// coldFloor itself stays set, so a lease at or below it is still
+	// refused after such a step.
 	if coldFloor == 0 || warm || s.now().Unix() >= coldFloor {
-		if err := writeNonceState(nonceFile, state); err != nil {
+		if err := writeNonceState(nonceFile, lease.EncodeState(next, lines)); err != nil {
 			err = fmt.Errorf("lease_state: %w", err)
 			s.grantLog(err)
 			return err
@@ -645,7 +685,10 @@ func (s *Server) applyGrantLocked(uid int, frame []byte) error {
 			s.mu.Unlock()
 		}
 	}
-	rows, err := lease.Parse(payload)
+	s.mu.Lock()
+	s.hwm, s.v2 = next.Seq, next.V2
+	s.mu.Unlock()
+	rows, err := lease.Parse(table)
 	if err != nil {
 		s.grantLog(err)
 		return err
@@ -656,9 +699,14 @@ func (s *Server) applyGrantLocked(uid int, frame []byte) error {
 		return err
 	}
 	sum := lease.TableHash(payload)
-	if hasHash && subtle.ConstantTimeCompare(oldHash[:], sum[:]) == 1 {
+	rowsSum := lease.TableHash(table)
+	// Same rows (whatever the seq or header): extend, keep the generation,
+	// no rebind. The receipt then names this payload. A later seq with a
+	// shorter expiry is the control plane's choice and is accepted.
+	if hasHash && subtle.ConstantTimeCompare(oldRows[:], rowsSum[:]) == 1 {
 		s.mu.Lock()
 		s.expires = l.ExpiresUnix
+		s.tableHash = sum
 		s.mu.Unlock()
 		if s.metrics != nil {
 			s.metrics.SetDegraded("")
@@ -677,6 +725,7 @@ func (s *Server) applyGrantLocked(uid int, frame []byte) error {
 	}
 	s.mu.Lock()
 	s.tableHash = sum
+	s.rowsHash = rowsSum
 	s.hasHash = true
 	s.expires = l.ExpiresUnix
 	s.mu.Unlock()
@@ -771,26 +820,33 @@ func WritePID(path string, pid int) error {
 	return nil
 }
 
-// loadNonces restores the nonces an earlier instance consumed. A missing,
-// unreadable or malformed file makes this instance cold, with floor
-// startUnix + MaxTTL, where startUnix is now.Unix() here. An earlier
-// instance consumed any lease at some wall time t0 <= start, and lease.Verify
-// refused an expiry past floor(t0) + MaxTTL (its only upper bound; the Skew
-// allowance is for past expiries only), and floor(t0) <= startUnix. So a
-// lease expiring after the floor was never consumed before, and one at or
-// before it is refused (lease_state_cold). This assumes the wall clock did
-// not step back between t0 and start, the same clock lease expiry uses, and
+// loadNonces restores the state an earlier instance wrote: its nonces, the
+// sequence high-water mark and the v2 latch. A missing, unreadable,
+// malformed or legacy (sinetd-nonces/1) file, or one written for another
+// control key (keyFP) or host, makes this instance cold, with mark 0, no
+// latch and floor startUnix + MaxTTL, where startUnix is now.Unix() here.
+// An earlier instance consumed any lease at some wall time t0 <= start,
+// and lease.Verify refused an expiry past floor(t0) + MaxTTL (its only
+// upper bound; the Skew allowance is for past expiries only), and
+// floor(t0) <= startUnix. So a lease expiring after the floor was never
+// consumed before, and one at or before it is refused (lease_state_cold):
+// that covers both replay and order, since a lease issued before the
+// start is refused whatever its seq. This assumes the wall clock did not
+// step back between t0 and start, the same clock lease expiry uses, and
 // that the earlier instance ran this Verify (MaxTTL 300 s). A fresh 300 s
 // lease is accepted about a second after start; a shorter one waits.
-func (s *Server) loadNonces(path string) {
+func (s *Server) loadNonces(path, keyFP, host string) {
 	now := s.now()
 	s.removeStaleTemps(path)
+	var st lease.State
 	body, err := config.ReadTrusted(path, lease.MaxNonceState)
 	if err == nil {
-		err = s.nonces.LoadState(body, now)
+		st, err = s.nonces.LoadState(body, now, keyFP, host)
 	}
 	s.mu.Lock()
 	s.nonceFile = path
+	s.keyFP = keyFP
+	s.hwm, s.v2 = st.Seq, st.V2
 	if err != nil {
 		s.coldFloor = now.Unix() + int64(lease.MaxTTL.Seconds())
 	}

@@ -3,8 +3,6 @@
 package serve
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -29,10 +27,7 @@ func TestGrantSocketRefusesOtherUID(t *testing.T) {
 		t.Skip("needs root to connect as another uid")
 	}
 	dir := filepath.Clean(t.TempDir())
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub, _ := testKeys()
 	pubPath := filepath.Join(dir, "control.pub")
 	writeMode(t, pubPath, []byte(base64.StdEncoding.EncodeToString(pub)), 0o600)
 	sock := shortSock(t, "grant")

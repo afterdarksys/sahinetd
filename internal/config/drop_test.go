@@ -186,3 +186,28 @@ func TestDropRuleAtMaterialize(t *testing.T) {
 		}
 	}
 }
+
+// Batch B: require_seq is read from [daemon] and defaults to false.
+func TestRequireSeqOption(t *testing.T) {
+	dir := t.TempDir()
+	key, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := filepath.Join(dir, "control.pub")
+	put(t, pub, []byte(base64.StdEncoding.EncodeToString(key)), 0o644)
+	p := filepath.Join(dir, "sinetd.toml")
+	body := fmt.Sprintf("version = \"sinetd/1\"\n\n[daemon]\nsource = \"fleet\"\nhost_id = \"h\"\ncontrol_pub_file = %q\n", pub)
+	put(t, p, []byte(body), 0o644)
+	if f, err := Load(p); err != nil || f.RequireSeq {
+		t.Fatalf("default: %v %v", f, err)
+	}
+	put(t, p, []byte(body+"require_seq = true\n"), 0o644)
+	if f, err := Load(p); err != nil || !f.RequireSeq {
+		t.Fatalf("set: %v %v", f, err)
+	}
+	put(t, p, []byte(body+"require_seq = \"yes\"\n"), 0o644)
+	if _, err := Load(p); err == nil {
+		t.Fatal("a string require_seq loaded")
+	}
+}

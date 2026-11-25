@@ -3,7 +3,6 @@ package serve
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
 	"fmt"
 	"log/slog"
@@ -30,10 +29,7 @@ type nonceFleet struct {
 func nonceFixture(t *testing.T, nonces string) *nonceFleet {
 	t.Helper()
 	dir := t.TempDir()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub, priv := testKeys()
 	pubPath := filepath.Join(dir, "control.pub")
 	writeMode(t, pubPath, []byte(base64.StdEncoding.EncodeToString(pub)), 0o600)
 	cfgPath := filepath.Join(dir, "sinetd.toml")

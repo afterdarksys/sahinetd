@@ -580,10 +580,7 @@ func TestStartGuards(t *testing.T) {
 
 func TestFleetGrant(t *testing.T) {
 	dir := filepath.Clean(t.TempDir())
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub, priv := testKeys()
 	pubPath := filepath.Join(dir, "control.pub")
 	writeMode(t, pubPath, []byte(base64.StdEncoding.EncodeToString(pub)), 0o600)
 	sock := shortSock(t, "grant")

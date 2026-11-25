@@ -1,6 +1,9 @@
 package serve
 
 import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/afterdarksys/sinetd/internal/lease"
 )
 
 var helperBin string
@@ -304,12 +309,35 @@ func echoUpstream(t *testing.T) string {
 	return ln.Addr().String()
 }
 
-// warmNonces writes an empty nonce state file in dir, so a fleet server
-// starting on it is not cold, and returns its path.
+// testKeySeed is the fixed control key of the fleet tests, so a state
+// file can be written for it before the server starts.
+var testKeySeed = []byte("sinetd-test-control-key-seed-32b")
+
+// testKeys returns the fixed test control key pair.
+func testKeys() (ed25519.PublicKey, ed25519.PrivateKey) {
+	priv := ed25519.NewKeyFromSeed(testKeySeed)
+	return priv.Public().(ed25519.PublicKey), priv
+}
+
+// keyFP is the fingerprint a state file names for pub.
+func keyFP(pub ed25519.PublicKey) string {
+	sum := sha256.Sum256(pub)
+	return hex.EncodeToString(sum[:])
+}
+
+// warmNonces writes an empty state file (no mark, no latch) for the test
+// key and host-1 in dir, so a fleet server starting on it is not cold, and
+// returns its path.
 func warmNonces(t *testing.T, dir string) string {
 	t.Helper()
-	p := filepath.Join(dir, "nonces")
-	if err := os.WriteFile(p, []byte("sinetd-nonces/1\n"), 0o600); err != nil {
+	pub, _ := testKeys()
+	return writeState(t, filepath.Join(dir, "nonces"), lease.State{Key: keyFP(pub), Host: "host-1"})
+}
+
+// writeState writes st (no nonces) at p, mode 0600, and returns p.
+func writeState(t *testing.T, p string, st lease.State) string {
+	t.Helper()
+	if err := os.WriteFile(p, lease.EncodeState(st, nil), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return p

@@ -21,10 +21,7 @@ import (
 func fleetFixture(t *testing.T) (*Server, ed25519.PrivateKey, string, string) {
 	t.Helper()
 	dir := t.TempDir()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub, priv := testKeys()
 	key := filepath.Join(dir, "a.pub")
 	writeMode(t, key, []byte(base64.StdEncoding.EncodeToString(pub)), 0600)
 	path := filepath.Join(dir, "config.toml")

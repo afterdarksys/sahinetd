@@ -10,27 +10,57 @@ import (
 	"time"
 )
 
-// Threats: a lease replayed after the daemon restarts. Every consumed
-// nonce is kept with its lease's expiry, and the caller persists that set
-// before the lease takes effect, so a restarted daemon can still refuse it.
-// The state text is parsed strictly and is bounded: NonceStateMax live
+// Threats: a lease replayed after the daemon restarts, and a lease applied
+// out of order after it restarts. Every consumed nonce is kept with its
+// lease's expiry, and the caller persists that set, the sequence
+// high-water mark and the v2 latch together, in one file, before the lease
+// takes effect, so a restarted daemon can still refuse a replay or a stale
+// lease. The state text is parsed strictly and is bounded: a fixed header
+// naming the control key and host it belongs to, then NonceStateMax live
 // entries, each a 32-hex nonce and a decimal expiry. Entries whose lease
-// can no longer be applied are pruned. This does not order leases (a stale
-// but unexpired lease with a fresh nonce is batch B) and does not protect
-// the file from a writer with the daemon's uid (batch P).
+// can no longer be applied are pruned. A file for another control key or
+// host loads nothing (the daemon is then cold). This does not protect the
+// file from a writer with the daemon's uid (batch P keeps every child off
+// that uid).
 
 // NonceStateMax is the most unexpired nonces kept. A control plane that
 // signs more than this many leases inside one lease lifetime (300 s, more
 // than 13 a second) is refused with lease_state_full.
 const NonceStateMax = 4096
 
-const nonceStateHeader = "sinetd-nonces/1\n"
+// stateHeader starts the state file. The older nonce-only format
+// (sinetd-nonces/1) carries no high-water mark, so it is not migrated: it
+// is lease_state_legacy and the daemon starts cold, which refuses every
+// lease an earlier instance could have applied.
+const (
+	stateHeader       = "sinetd-state/2\n"
+	legacyStateHeader = "sinetd-nonces/1\n"
+)
 
-var nonceLineRe = regexp.MustCompile(`^[0-9a-f]{32} [1-9][0-9]{0,18}$`)
+var (
+	nonceLineRe = regexp.MustCompile(`^[0-9a-f]{32} [1-9][0-9]{0,18}$`)
+	stateKeyRe  = regexp.MustCompile(`^key=[0-9a-f]{64}$`)
+	stateSeqRe  = regexp.MustCompile(`^seq=(0|[1-9][0-9]{0,15})$`)
+)
 
-// MaxNonceState is the largest state text: the header and NonceStateMax
-// lines of 32 + 1 + 19 + 1 bytes.
-const MaxNonceState = int64(len(nonceStateHeader) + NonceStateMax*53)
+// maxStateHost is the longest host line value: config's host_id is at most
+// 128 runes of up to 4 bytes.
+const maxStateHost = 512
+
+// MaxNonceState is the largest state text: the header lines and
+// NonceStateMax lines of 32 + 1 + 19 + 1 bytes.
+const MaxNonceState = int64(len(stateHeader)+len("key=")+64+1+len("host=")+maxStateHost+1+len("seq=")+16+1+len("v2=1\n")) + NonceStateMax*53
+
+// State is the metadata line block of the state file: the control key's
+// fingerprint (hex SHA-256 of the raw key) and host it belongs to, the
+// highest sequence applied (0: none), and whether any v2 lease has
+// applied (once set, a v1 lease is stale).
+type State struct {
+	Key  string
+	Host string
+	Seq  int64
+	V2   bool
+}
 
 // Nonces remembers consumed nonces: for NonceTTL after use, and until its
 // lease's expiry for the persisted set.
@@ -52,8 +82,8 @@ func (n *Nonces) Remember(nonce string, now time.Time) error {
 }
 
 // Consume records nonce, from a lease expiring at expires (0 when the
-// caller does not persist), and returns the state text to persist before
-// the lease takes effect. A nonce already consumed is replay. A nonce that
+// caller does not persist), and returns the nonce lines to persist, with
+// EncodeState, before the lease takes effect. A nonce already consumed is replay. A nonce that
 // would make the persisted set exceed NonceStateMax is lease_state_full and
 // is not consumed.
 func (n *Nonces) Consume(nonce string, expires int64, now time.Time) ([]byte, error) {
@@ -88,7 +118,7 @@ func (n *Nonces) Consume(nonce string, expires int64, now time.Time) ([]byte, er
 	if expires > 0 {
 		n.exp[nonce] = expires
 	}
-	return encodeNonceState(n.exp), nil
+	return encodeNonceLines(n.exp), nil
 }
 
 // pruneLocked drops persisted nonces whose lease expired more than Skew
@@ -103,15 +133,22 @@ func (n *Nonces) pruneLocked(now time.Time) {
 	}
 }
 
-// LoadState restores the persisted set from state text read at start. It
-// is strict: a wrong header, a malformed or duplicate line, an empty line,
-// a missing final newline, more than NonceStateMax entries or an expiry
-// later than now plus MaxTTL and Skew (no lease could carry it) is
-// lease_state_bad, and nothing is loaded.
-func (n *Nonces) LoadState(body []byte, now time.Time) error {
-	m, err := parseNonceState(body, now)
+// LoadState restores the persisted set from state text read at start, if
+// the text belongs to key (the control key's fingerprint) and host, and
+// returns its metadata. It is strict: a wrong header, a malformed,
+// missing or duplicate line, an empty line, a missing final newline, more
+// than NonceStateMax entries, an expiry or sequence later than now plus
+// MaxTTL and Skew (no lease could carry it), or a sequence without the v2
+// latch (or the latch without one) is lease_state_bad; the older nonce-only
+// format is lease_state_legacy; another key or host is
+// lease_state_mismatch. In each case nothing is loaded.
+func (n *Nonces) LoadState(body []byte, now time.Time, key, host string) (State, error) {
+	st, m, err := parseState(body, now)
 	if err != nil {
-		return err
+		return State{}, err
+	}
+	if st.Key != key || st.Host != host {
+		return State{}, errors.New("lease_state_mismatch")
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -122,48 +159,97 @@ func (n *Nonces) LoadState(body []byte, now time.Time) error {
 		n.exp[k] = e
 	}
 	n.pruneLocked(now)
-	return nil
+	return st, nil
 }
 
-func parseNonceState(body []byte, now time.Time) (map[string]int64, error) {
+func parseState(body []byte, now time.Time) (State, map[string]int64, error) {
 	bad := errors.New("lease_state_bad")
-	if int64(len(body)) > MaxNonceState || !bytes.HasPrefix(body, []byte(nonceStateHeader)) {
-		return nil, bad
+	if int64(len(body)) > MaxNonceState {
+		return State{}, nil, bad
 	}
-	rest := body[len(nonceStateHeader):]
-	m := map[string]int64{}
-	if len(rest) == 0 {
-		return m, nil
+	if bytes.HasPrefix(body, []byte(legacyStateHeader)) {
+		return State{}, nil, errors.New("lease_state_legacy")
 	}
-	if rest[len(rest)-1] != '\n' {
-		return nil, bad
+	if !bytes.HasPrefix(body, []byte(stateHeader)) || body[len(body)-1] != '\n' {
+		return State{}, nil, bad
+	}
+	lines := bytes.Split(body[len(stateHeader):len(body)-1], []byte("\n"))
+	if len(lines) < 4 {
+		return State{}, nil, bad
 	}
 	ceiling := now.Unix() + int64(MaxTTL.Seconds()) + int64(Skew.Seconds())
-	for _, line := range bytes.Split(rest[:len(rest)-1], []byte("\n")) {
+	var st State
+	if !stateKeyRe.Match(lines[0]) {
+		return State{}, nil, bad
+	}
+	st.Key = string(lines[0][len("key="):])
+	host, ok := bytes.CutPrefix(lines[1], []byte("host="))
+	if !ok || len(host) == 0 || len(host) > maxStateHost {
+		return State{}, nil, bad
+	}
+	st.Host = string(host)
+	if !stateSeqRe.Match(lines[2]) {
+		return State{}, nil, bad
+	}
+	seq, err := strconv.ParseInt(string(lines[2][len("seq="):]), 10, 64)
+	if err != nil || seq > MaxSeq || seq > ceiling*1_000_000 {
+		return State{}, nil, bad
+	}
+	st.Seq = seq
+	switch string(lines[3]) {
+	case "v2=0":
+	case "v2=1":
+		st.V2 = true
+	default:
+		return State{}, nil, bad
+	}
+	if st.V2 != (st.Seq > 0) {
+		return State{}, nil, bad
+	}
+	m := map[string]int64{}
+	if len(lines) == 4 {
+		return st, m, nil
+	}
+	for _, line := range lines[4:] {
 		if !nonceLineRe.Match(line) || len(m) >= NonceStateMax {
-			return nil, bad
+			return State{}, nil, bad
 		}
 		nonce, expText, _ := bytes.Cut(line, []byte(" "))
 		e, err := strconv.ParseInt(string(expText), 10, 64)
 		if err != nil || e > ceiling {
-			return nil, bad
+			return State{}, nil, bad
 		}
 		if _, dup := m[string(nonce)]; dup {
-			return nil, bad
+			return State{}, nil, bad
 		}
 		m[string(nonce)] = e
 	}
-	return m, nil
+	return st, m, nil
 }
 
-func encodeNonceState(m map[string]int64) []byte {
+// EncodeState is the state text for st and nonce lines from Consume.
+func EncodeState(st State, nonceLines []byte) []byte {
+	var b bytes.Buffer
+	b.WriteString(stateHeader)
+	b.WriteString("key=" + st.Key + "\n")
+	b.WriteString("host=" + st.Host + "\n")
+	b.WriteString("seq=" + strconv.FormatInt(st.Seq, 10) + "\n")
+	if st.V2 {
+		b.WriteString("v2=1\n")
+	} else {
+		b.WriteString("v2=0\n")
+	}
+	b.Write(nonceLines)
+	return b.Bytes()
+}
+
+func encodeNonceLines(m map[string]int64) []byte {
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	var b bytes.Buffer
-	b.WriteString(nonceStateHeader)
 	for _, k := range keys {
 		b.WriteString(k)
 		b.WriteByte(' ')
