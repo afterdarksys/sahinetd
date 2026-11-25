@@ -300,6 +300,16 @@ Tests:
 - **No macOS test for the `ForkLock` path in `pair_other.go`.** Added `TestStreamPairUnderForkLock` (non-Linux): with the fork lock held for writing, `streamPair` does not return, and once released both ends are close-on-exec.
 - Not changed, noted: `TestTLSExecSocketpairDoesNotLeak` (Linux, from H2) dials with `InsecureSkipVerify` against its self-signed test certificate, which SECURITY-RULES rule 5 forbids even in tests. It should pin the test CA, as `TestTLS` does.
 
+### Second recheck: accepted limits
+
+Recorded, not changed:
+- **`check` as root can accept a file the daemon cannot read.** `run_as` covers private keys only. A certificate, client CA or the config itself that the daemon cannot read still passes `check` as root; `run` then refuses at start, so it fails closed, but late.
+- **A symlinked parent directory of a key is accepted.** `O_NOFOLLOW` covers the last path component only. Keys live under root-owned `/etc/sinetd`, so only root can plant such a link.
+- **Mutations accepted as hard to test:**
+  - R1b (check only the first uid in `/proc/<pid>/status`): a test needs a sinetd process whose real, saved or fs uid differs from its effective uid, which the daemon never is; building one means a helper that half-drops its own uids, for a case the owner check already refuses through the effective uid.
+  - R1c (signal with `kill` instead of the pidfd): the difference only shows when the pid exits and is reused between the checks and the signal, a race no test can reach on demand.
+  - H3 and H4 (skip the file and directory fsync): the difference only shows after a power loss or kernel crash, not after a process exit, and `/run` is a tmpfs where fsync is a no-op.
+
 ## Integration points (raised before the review)
 
 1. **Caps under sahinit.** This is the decision above, and it is folded into batch P.
