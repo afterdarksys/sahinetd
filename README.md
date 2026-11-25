@@ -17,6 +17,14 @@ sinetd debug  --service name --peer ip [--config path]
 
 Exit 1 is a failed check or run. Exit 2 is usage.
 
+`[daemon] run_as = "65532:65532"` names the uid and gid the daemon runs as. `run` refuses to start as anyone else (`run_as_mismatch`), and `check` reads private keys as that identity would, so `check` run as root accepts exactly the key layouts the daemon can load. Without `run_as`, `check` judges keys as the user running it. Set it whenever `check` and `run` run as different users.
+
+A private key must not be readable by other. Two layouts pass (anything else is `key_perm`, or `config_perm` for another owner):
+- owned by the daemon's uid, readable by it, not group-readable (`65532:65532 0600`);
+- owned by root and group-readable, with the daemon's own group, not group 0 (`root:65532 0640`).
+
+A key readable only through a supplementary group is refused. `check` does not prove the daemon can search the key's directory.
+
 ## Local lab
 
 `source = "local"` is the lab and outage path. It serves the services in the file and ignores fleet grants. Listeners are degraded, reason `source_local`.

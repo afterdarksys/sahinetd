@@ -53,9 +53,15 @@ type File struct {
 	UpstreamRoot string
 	CertDir      string
 	PIDFile      string
-	MetricsNet   string
-	MetricsAddr  string
-	Services     []Service
+	// RunAs is set when the file names run_as, the uid and gid the daemon
+	// runs as. check run as root reads private keys as that identity would,
+	// and run refuses to start as any other.
+	RunAs       bool
+	RunUID      int
+	RunGID      int
+	MetricsNet  string
+	MetricsAddr string
+	Services    []Service
 }
 
 // Active is the table Run serves. Fleet mode ignores Services from the file.
@@ -120,6 +126,7 @@ type rawDaemon struct {
 	UpstreamRoot string `toml:"upstream_root"`
 	CertDir      string `toml:"cert_dir"`
 	PIDFile      string `toml:"pid_file"`
+	RunAs        string `toml:"run_as"`
 	Metrics      string `toml:"metrics"`
 }
 
@@ -234,6 +241,13 @@ func parse(body []byte, path string) (*File, error) {
 		}
 		f.PIDFile = filepath.Clean(f.PIDFile)
 	}
+	if raw.Daemon.RunAs != "" {
+		uid, gid, err := parseRunAs(raw.Daemon.RunAs)
+		if err != nil {
+			return nil, err
+		}
+		f.RunAs, f.RunUID, f.RunGID = true, uid, gid
+	}
 	netw, addr, err := parseMetrics(raw.Daemon.Metrics)
 	if err != nil {
 		return nil, err
@@ -264,7 +278,7 @@ func parse(body []byte, path string) (*File, error) {
 		}
 		seenAddr[key] = svc.Name
 		if src == "local" {
-			if err := checkMaterial(&svc); err != nil {
+			if err := checkMaterial(&svc, f); err != nil {
 				return nil, err
 			}
 		}
@@ -656,14 +670,15 @@ func underRoot(path, root string) error {
 	return nil
 }
 
-func checkMaterial(svc *Service) error {
+func checkMaterial(svc *Service, f *File) error {
 	if !svc.TLS {
 		return nil
 	}
 	if _, err := ReadTrusted(svc.CertFile, maxCert); err != nil {
 		return fmt.Errorf("bad_cert: %w", err)
 	}
-	if _, err := ReadSecret(svc.KeyFile, maxCert); err != nil {
+	uid, gid := f.daemonID()
+	if _, err := readSecretAs(svc.KeyFile, maxCert, uid, gid); err != nil {
 		return fmt.Errorf("bad_cert: %w", err)
 	}
 	if _, err := tls.LoadX509KeyPair(svc.CertFile, svc.KeyFile); err != nil {
@@ -679,6 +694,42 @@ func checkMaterial(svc *Service) error {
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(b) {
 		return errors.New("bad_cert")
+	}
+	return nil
+}
+
+// parseRunAs reads run_as, "uid:gid" in decimal.
+func parseRunAs(s string) (int, int, error) {
+	u, g, ok := strings.Cut(s, ":")
+	if !ok {
+		return -1, -1, errors.New("bad_run_as")
+	}
+	uid, uerr := strconv.ParseUint(u, 10, 32)
+	gid, gerr := strconv.ParseUint(g, 10, 32)
+	if uerr != nil || gerr != nil || uid == 1<<32-1 || gid == 1<<32-1 {
+		return -1, -1, errors.New("bad_run_as")
+	}
+	return int(uid), int(gid), nil
+}
+
+// daemonID is the identity whose view of a private key counts: run_as when
+// the file sets it, otherwise this process's euid and egid.
+func (f *File) daemonID() (uint32, uint32) {
+	if f != nil && f.RunAs {
+		return uint32(f.RunUID), uint32(f.RunGID)
+	}
+	return uint32(os.Geteuid()), uint32(os.Getegid())
+}
+
+// CheckRunAs refuses a process whose euid or egid is not run_as
+// (run_as_mismatch), so the key layout check approved is the one run reads.
+// A file without run_as passes.
+func (f *File) CheckRunAs() error {
+	if f == nil || !f.RunAs {
+		return nil
+	}
+	if os.Geteuid() != f.RunUID || os.Getegid() != f.RunGID {
+		return errors.New("run_as_mismatch")
 	}
 	return nil
 }

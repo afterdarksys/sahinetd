@@ -151,7 +151,7 @@ Tests: a symlinked pid file is refused, and a pid that is not sinetd is refused 
 
 Where: `config/perm.go:37`.
 
-Fix: a private key with `mode&0o044 != 0` is refused (`key_perm`). Certificates and CAs keep the current rule.
+Fix: a private key with `mode&0o044 != 0` is refused (`key_perm`). Certificates and CAs keep the current rule. The recheck replaced this rule (R2 below).
 
 Test: modes 0644 and 0640 are refused for a key, and 0600 is accepted.
 
@@ -206,6 +206,28 @@ Fix (`config.ReadOwned`, `cmd/sinetd/pid_*.go`):
 Tests (`cmd/sinetd/pid_test.go`):
 - `TestRootReloadsDaemonAs65532` (Linux root): a copy of the test binary runs as 65532 and writes its pid file. 65534 gets `config_perm`. Root gets `pid_owner` once the file is owned by 65534, and again by root, and `config_perm` when it is mode 0664; the daemon is still running after each. Root then reloads it, and so does 65532. Without `CAP_SYS_PTRACE` the test checks that root gets `pid_mismatch` and skips the success path.
 - `TestReloadRefusesUntrustedPIDFile` (all systems): the pid names a live helper that exits on SIGHUP. A symlink must be `config_symlink` and modes 0664, 0646 and 0666 must be `config_perm`, with the helper still running. A plain `os.ReadFile` would signal it (N8b).
+
+### R2 (medium, regression): no key layout passes both `check` as root and `run` as 65532
+
+L8's `mode&0o044` refused `root:65532 0640`, the layout that worked before. `root:root 0600` passed `check` as root, but the daemon got `EACCES`. `65532:65532 0600` passed the daemon, but `check` as root got `config_perm`.
+
+**Decision: `[daemon] run_as = "uid:gid"`.** `check` cannot know the daemon's identity, and the unit file is not something sinetd reads. Guessing from the key's group (accept a root-owned group-readable key whose group is not 0) would let `check` approve a key for a group the daemon is not in. So the config says it:
+- `run_as` is decimal `uid:gid`. Anything else is `bad_run_as`.
+- `run` (and a reload) refuses a process whose euid or egid is not `run_as`: `run_as_mismatch`. So the identity `check` assumed is the one that runs.
+- Without `run_as`, keys are judged as the calling process. That is the old behaviour for a daemon, and for `check` it speaks for a daemon that runs as the caller.
+
+The key rule (`readSecretAs`), for a daemon `uid:gid`:
+- other-read is always `key_perm`;
+- owned by `uid`: owner-readable and not group-readable, or `key_perm`;
+- owned by root: group-readable, with group `gid`, and `gid` not 0, or `key_perm`;
+- any other owner: `config_perm`.
+
+`check` reads with `run_as`, and the listener (`ServerTLS`) and signed rows (`loadFleetCerts`) read as the process, which `run_as_mismatch` makes the same identity. A key the daemon could read only through a supplementary group is refused, which is the fail-closed side. Not covered: a key directory the daemon cannot search still passes `check` as root.
+
+Tests (`internal/config/secret_test.go`, `secret_linux_test.go`):
+- `TestKeyLayoutsMatchDaemon` (Linux root): 16 layouts, each loaded by `check` as root with `run_as = "65532:65532"` and by a copy of the test binary running as 65532 doing what `run` does. Each layout is accepted by both or by neither. Accepted: `root:65532` 0640, 0440 and 0040, and `65532:65532` 0600 and 0400.
+- `TestKeyCallSitesReadSecret`: a key mode 0644 is refused by `Load` (N3e), `ServerTLS` (N3c) and `loadFleetCerts` (N3d), and mode 0600 is accepted by all three.
+- `TestRunAs`, `TestReadSecretAsOwner`, and `TestStartGuards` for `run_as_mismatch` at start.
 
 ## Integration points (raised before the review)
 

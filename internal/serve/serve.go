@@ -225,6 +225,10 @@ func (s *Server) Start(ctx context.Context) error {
 		s.mu.Unlock()
 		return errors.New("bad_config")
 	}
+	if err := s.File.CheckRunAs(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	id := make([]byte, 16)
 	if _, err := rand.Read(id); err != nil {
 		s.mu.Unlock()
@@ -389,6 +393,9 @@ func (s *Server) Reload() error {
 	}
 	if old != nil && f.Source != old.Source {
 		return errors.New("bad_source")
+	}
+	if err := f.CheckRunAs(); err != nil {
+		return err
 	}
 	if f.ControlPub != "" {
 		key, fp, err := s.readPin(f.ControlPub, pinned)

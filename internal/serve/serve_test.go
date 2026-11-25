@@ -507,6 +507,14 @@ func TestStartGuards(t *testing.T) {
 	if code(fresh.Start(context.Background())) != "closed" {
 		t.Fatal("fresh close")
 	}
+	// Recheck R2: a process that is not the file's run_as does not start.
+	other := localFile(echoSvc("127.0.0.1:0", "echo"))
+	other.RunAs, other.RunUID, other.RunGID = true, os.Geteuid()+1, os.Getegid()
+	wrong := &Server{Log: slog.New(slog.DiscardHandler), File: other}
+	t.Cleanup(wrong.Close)
+	if code(wrong.Start(context.Background())) != "run_as_mismatch" {
+		t.Fatal("run_as of another uid")
+	}
 }
 
 func TestFleetGrant(t *testing.T) {

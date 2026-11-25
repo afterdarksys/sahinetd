@@ -12,10 +12,13 @@ import (
 // group or other can write, can be swapped for a listener, a command, or a
 // certificate. ReadTrusted opens with O_NOFOLLOW, refuses a symlink, and
 // refuses that owner and mode. It does not walk parents up to /, so a sticky
-// world-writable directory is not itself a failure. It does not prove the
-// file stays unchanged after the read. A private key (ReadSecret) must also
-// be unreadable by group and other (key_perm): an exec child running as
-// another uid must never read a TLS key. ReadOwned lets root read a file
+// world-writable directory is not itself a failure, and a directory the
+// daemon cannot search is not detected by check run as root. It does not
+// prove the file stays unchanged after the read. A private key (ReadSecret)
+// must be unreadable by other and readable only by the daemon's uid or, for
+// a root-owned key, the daemon's own group (key_perm): an exec child running
+// as another uid must never read a TLS key. Supplementary groups are not
+// counted, so a key readable only through one is refused. ReadOwned lets root read a file
 // another uid owns, such as the daemon's pid file, and returns that owner:
 // the caller must hold what the file names to the same uid, so the owner
 // vouches only for its own processes.
@@ -44,16 +47,41 @@ func ReadOwned(path string, max int64) ([]byte, uint32, error) {
 	return body, owner, nil
 }
 
-// ReadSecret is ReadTrusted for a private key: no group or other read bit
-// either.
+// ReadSecret is ReadTrusted for a private key, read as this process's euid
+// and egid would read it (see readSecretAs).
 func ReadSecret(path string, max int64) ([]byte, error) {
-	body, err := readChecked(path, max, func(st *unix.Stat_t) error {
-		if st.Mode&0o044 != 0 {
+	return readSecretAs(path, max, uint32(os.Geteuid()), uint32(os.Getegid()))
+}
+
+// readSecretAs reads a private key that the daemon, running as uid and gid,
+// can read and no other uid but root can (recheck R2). Other-read is always
+// key_perm. Two layouts pass:
+//   - owned by uid, readable by its owner, not group-readable;
+//   - owned by root, group-readable, its group gid and not 0, so the daemon
+//     reads it through its own group.
+//
+// Any other owner is config_perm. A layout uid could not read is key_perm,
+// so check run as root (as run_as) accepts exactly what the daemon will.
+func readSecretAs(path string, max int64, uid, gid uint32) ([]byte, error) {
+	return readChecked(path, max, func(st *unix.Stat_t) error {
+		m := uint32(st.Mode)
+		if m&0o004 != 0 {
 			return errors.New("key_perm")
 		}
-		return ownerRule(st.Uid, false)
+		switch {
+		case st.Uid == uid:
+			if m&0o040 != 0 || uid != 0 && m&0o400 == 0 {
+				return errors.New("key_perm")
+			}
+		case st.Uid == 0:
+			if m&0o040 == 0 || st.Gid != gid || gid == 0 {
+				return errors.New("key_perm")
+			}
+		default:
+			return errors.New("config_perm")
+		}
+		return nil
 	})
-	return body, err
 }
 
 // ownerRule allows root and the euid, and any owner for a root caller when

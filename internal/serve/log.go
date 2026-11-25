@@ -49,7 +49,7 @@ func knownCode(s string) bool {
 		"peer_uid", "grant_path", "metrics_addr", "bad_table", "bad_order", "started",
 		"busy", "restart_required", "closed", "ready", "backend", "bad_key", "bad_addr",
 		"key_perm", "root_refused", "wait_allow", "udp_idle_required", "pid_mismatch",
-		"pid_owner", "pidfd_unsupported":
+		"pid_owner", "pidfd_unsupported", "bad_run_as", "run_as_mismatch":
 		return true
 	default:
 		return false
