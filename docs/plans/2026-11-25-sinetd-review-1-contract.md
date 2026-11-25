@@ -566,6 +566,10 @@ Tests:
 
 Checked in a privileged container with `sleep infinity` as PID 1 and no `--init`: with the old function, after one earlier run left a zombie, `TestPrivilegeIdleChildDies`, `TestPrivilegeRemovedWaitServiceEnds`, `TestPrivilegeUDPWaitRegates` and `TestPrivilegeSIGTERMLeavesNoChild` fail with that zombie's pid; with the new one the whole package passes with zombies present. Reaping instead was declined: a test process that reaps unknown children (a subreaper calling `wait4(-1)`) would steal the exits of its own `exec.Cmd`s.
 
+### Q4: the kill loop in `Close` is kept
+
+Removing the loop still survives the tests: `Close` cancels every slot first and the cancel kills each child through the same `killGroup`, asynchronously, from os/exec's context watcher. Nothing makes that kill finish before the process exits, so the synchronous loop stays, as the reviewer asked. Making `Close` wait for it deterministically would mean waiting for every `runChild` to reap its child (up to `WaitDelay` each), a change to shutdown timing for the owner to decide; not done.
+
 ## Integration points (raised before the review)
 
 1. **Caps under sahinit.** This is the decision above, and it is folded into batch P.
