@@ -344,6 +344,54 @@ func TestTLS(t *testing.T) {
 	}
 }
 
+// Recheck R3: TCP wait with TLS is not wait_allow, because the parent
+// accepts and gates every connection itself: a peer outside the allow
+// list gets nothing, and one inside is served.
+func TestTLSWaitAppliesAllow(t *testing.T) {
+	certPEM, keyPEM := testCert(t)
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(certPEM) {
+		t.Fatal("pool")
+	}
+	dial := func(addr string) (string, error) {
+		d := &tls.Dialer{NetDialer: &net.Dialer{Timeout: 3 * time.Second},
+			Config: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: pool, ServerName: "localhost"}}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		c, err := d.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return "", err
+		}
+		defer c.Close()
+		if err := c.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			return "", err
+		}
+		if _, err := io.WriteString(c, "hi"); err != nil {
+			return "", err
+		}
+		if err := c.(*tls.Conn).CloseWrite(); err != nil {
+			return "", err
+		}
+		b, err := io.ReadAll(c)
+		return string(b), err
+	}
+	for _, c := range []struct {
+		allow string
+		want  string
+	}{{"10.0.0.0/8", ""}, {"127.0.0.0/8", "hi"}} {
+		svc := echoSvc("127.0.0.1:0", "echo")
+		svc.Wait, svc.TLS, svc.CertPEM, svc.KeyPEM = true, true, certPEM, keyPEM
+		_, n, _ := net.ParseCIDR(c.allow)
+		svc.Allow, svc.Nets = []string{c.allow}, []net.IPNet{*n}
+		s := start(t, localFile(svc), nil)
+		got, _ := dial(s.LocalAddr("echo").String())
+		if got != c.want {
+			t.Errorf("allow %s: got %q, want %q", c.allow, got, c.want)
+		}
+		s.Close()
+	}
+}
+
 func TestProxy(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

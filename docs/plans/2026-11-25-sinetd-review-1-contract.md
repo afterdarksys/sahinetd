@@ -100,7 +100,7 @@ Where:
 What happens: `bind=public` with `wait` and `allow=[10.8.0.0/24]` passes `check` and is open to the internet. `debug` says deny for peers that are in fact served.
 
 Fix, at config load, in `check`, and in the signed table's validation alike:
-- **TCP `wait`** is refused (`wait_allow`) unless `allow` already admits every peer that can reach the socket: a `/0`, or for a loopback bind a net holding the loopback address. A wait child accepts for itself, so the allow list cannot apply.
+- **TCP `wait`** is refused (`wait_allow`) unless `allow` already admits every peer that can reach the socket: a `/0`, or for a loopback bind a net holding the loopback address. A wait child accepts for itself, so the allow list cannot apply. The recheck made this family-aware and exempted TLS (R3 below).
 - **UDP exec** must set `idle` (`udp_idle_required`), so a child ends and the parent gates the next peer again.
 - **One rule for both sources.** The rule is in `allowRule`, which config load and `Materialize` (signed tables) share.
 - **`debug` is unchanged.** With the rule in place, its answer for TCP wait is true. Its UDP answer is the first datagram's, as the README states.
@@ -228,6 +228,23 @@ Tests (`internal/config/secret_test.go`, `secret_linux_test.go`):
 - `TestKeyLayoutsMatchDaemon` (Linux root): 16 layouts, each loaded by `check` as root with `run_as = "65532:65532"` and by a copy of the test binary running as 65532 doing what `run` does. Each layout is accepted by both or by neither. Accepted: `root:65532` 0640, 0440 and 0040, and `65532:65532` 0600 and 0400.
 - `TestKeyCallSitesReadSecret`: a key mode 0644 is refused by `Load` (N3e), `ServerTLS` (N3c) and `loadFleetCerts` (N3d), and mode 0600 is accepted by all three.
 - `TestRunAs`, `TestReadSecretAsOwner`, and `TestStartGuards` for `run_as_mismatch` at start.
+
+### R3 (low-medium, fail-open): `wait_allow` passed `::/0` on an IPv4 bind
+
+`admitsAll` took any zero-length prefix, whatever its family. A wait service with `allow = ["::/0"]` on an IPv4 bind served everyone, while the same nowait service denied every IPv4 peer. On `127.0.0.1` it passed through the loopback branch, since `::/0` holds `::1`.
+
+Fix (`config.admitsAll`, the rule `allowRule` applies to config files and to `Materialize` alike):
+- only a net of the bind address's family counts;
+- a non-loopback bind needs a /0 of that family;
+- a loopback bind needs a net holding the bind address, and for IPv4 a prefix of at most 8, since any `127/8` source can reach a `127.0.0.1` socket. `127.0.0.1/32` on a `127.0.0.1` wait service is now `wait_allow`;
+- an IPv4-mapped net (`::ffff:a.b.c.d/96` and longer) is IPv4, as `net.IPNet.Contains` treats it, so `::ffff:0.0.0.0/96` is `0.0.0.0/0`;
+- a service with no parsable bind address admits nothing.
+
+**Decision: TCP wait with TLS is allowed again.** With TLS the dispatcher runs the normal accept loop (`serveSlot`: wait goes to the child only when there is no TLS config), so the parent gates each peer before the handshake. Refusing it as `wait_allow` refused a config that does enforce its list. `TestTLSWaitAppliesAllow` shows a peer outside the list gets nothing and one inside is served.
+
+Tests:
+- `TestWaitAllowRule`: the old `::/0` case is flipped. New cases: IPv4 bind with `::/0`, IPv6 bind with `0.0.0.0/0` and with `::ffff:0.0.0.0/96`, loopback v4 with `::/0` and `::1/128`, loopback v6 with `0.0.0.0/0` and `127.0.0.0/8`, `127.0.0.1/32` on a v4 loopback, `::ffff:0.0.0.0/96` on an IPv4 bind (accepted) and `::ffff:10.0.0.0/104` (refused), public binds with `10.0.0.0/8` (N7b), `127.0.0.0/8` and `203.0.0.0/8`, a /8 that holds the bind address, which fails if the `!nonLoop &&` guard is dropped (N7c).
+- `TestWaitAllowBothSources`: the same answers from a config file (public and `127.0.0.1` binds) and from a signed row, and TLS wait loads.
 
 ## Integration points (raised before the review)
 

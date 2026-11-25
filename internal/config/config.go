@@ -402,6 +402,7 @@ func buildService(rs rawService, def rawDefaults, f *File) (Service, error) {
 		return Service{}, err
 	}
 	svc.Allow, svc.Nets = append([]string(nil), rs.Allow...), nets
+	svc.TLS = rs.TLS
 	if err := allowRule(&svc); err != nil {
 		return Service{}, err
 	}
@@ -423,7 +424,6 @@ func buildService(rs rawService, def rawDefaults, f *File) (Service, error) {
 		}
 		svc.Upstream = rs.Upstream
 	}
-	svc.TLS = rs.TLS
 	svc.CertFile = rs.Cert
 	svc.KeyFile = rs.Key
 	svc.ClientCAFile = rs.ClientCA
@@ -551,8 +551,9 @@ func allowRule(svc *Service) error {
 	if svc.Wait && svc.Backend == "exec" {
 		// A TCP wait child accepts for itself, so no allow list can apply
 		// to its peers: the list must already admit every peer that can
-		// reach the socket (review 1 M4).
-		if svc.Proto == "tcp" && !admitsAll(svc.Nets, nonLoop) {
+		// reach the socket (review 1 M4). With TLS the parent accepts and
+		// gates each connection, so wait does not hand the listener over.
+		if svc.Proto == "tcp" && !svc.TLS && !admitsAll(svc.Nets, hostIP(svc.Addr), nonLoop) {
 			return errors.New("wait_allow")
 		}
 		// A UDP child owns the socket after the first datagram; idle
@@ -564,19 +565,43 @@ func allowRule(svc *Service) error {
 	return nil
 }
 
-// admitsAll reports whether nets admit every peer of a socket: a /0 for a
-// non-loopback bind, or for a loopback bind a net holding the loopback
-// address.
-func admitsAll(nets []net.IPNet, nonLoop bool) bool {
+// admitsAll reports whether nets admit every peer that can reach a socket
+// bound to bind, counting only nets of bind's address family (recheck R3):
+// for a non-loopback bind a /0, and for a loopback bind a net holding the
+// bind address and, for IPv4, all of 127.0.0.0/8 (a prefix of at most 8),
+// since any 127/8 source can connect. A nil bind admits nothing.
+func admitsAll(nets []net.IPNet, bind net.IP, nonLoop bool) bool {
+	if bind == nil {
+		return false
+	}
+	v4 := bind.To4() != nil
 	for _, n := range nets {
-		if ones, _ := n.Mask.Size(); ones == 0 {
+		netV4, ones := netFamily(n)
+		if netV4 != v4 {
+			continue
+		}
+		if nonLoop && ones == 0 {
 			return true
 		}
-		if !nonLoop && (n.Contains(net.IPv4(127, 0, 0, 1)) || n.Contains(net.IPv6loopback)) {
+		if !nonLoop && n.Contains(bind) && (!v4 || ones <= 8) {
 			return true
 		}
 	}
 	return false
+}
+
+// netFamily reports whether n is an IPv4 net and its prefix length in that
+// family. An IPv4-mapped IPv6 net (::ffff:a.b.c.d/96 and longer) is IPv4,
+// as Contains treats it, so ::ffff:0.0.0.0/96 is 0.0.0.0/0.
+func netFamily(n net.IPNet) (bool, int) {
+	ones, bits := n.Mask.Size()
+	if bits == 32 {
+		return true, ones
+	}
+	if bits == 128 && ones >= 96 && n.IP.To4() != nil {
+		return true, ones - 96
+	}
+	return false, ones
 }
 
 func loopbackAddr(addr string) bool {

@@ -89,7 +89,7 @@ UDP proxy requests default to a five-second response deadline when `idle` is omi
 
 UDP `wait` peeks one datagram, applies the allow list to that peer, and then hands the socket to the child. Datagrams that arrive after the handoff are the child's, so a UDP exec service must set `idle` (`udp_idle_required`): the child ends when idle and the parent gates the next peer. A UDP allow list rests on the datagram's source address, which a sender can forge: it is a filter, not authentication.
 
-TCP `wait` hands the listening socket to the child. The parent cannot see later accepts, so no allow list can apply to them: a TCP `wait` service is refused (`wait_allow`) unless its allow list already admits every peer that can reach the socket, a `/0`, or for a loopback bind a net holding the loopback address. Unix sockets cannot use `wait`, because the parent must accept to read the peer uid.
+TCP `wait` hands the listening socket to the child. The parent cannot see later accepts, so no allow list can apply to them: a TCP `wait` service is refused (`wait_allow`) unless its allow list already admits every peer that can reach the socket. Only nets of the bind address's family count: a non-loopback bind needs `0.0.0.0/0` for an IPv4 address (or `::ffff:0.0.0.0/96`, the same net) or `::/0` for an IPv6 one, and a loopback bind needs a net holding the bind address, for `127.0.0.1` all of `127.0.0.0/8`. With `tls = true` the parent accepts, gates and unwraps each connection itself, so a TLS `wait` service keeps its allow list and is not refused. Unix sockets cannot use `wait`, because the parent must accept to read the peer uid.
 
 ## Init
 
