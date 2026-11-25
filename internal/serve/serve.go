@@ -3,8 +3,10 @@ package serve
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -66,7 +68,10 @@ type Server struct {
 	hasHash   bool
 	expires   int64
 
-	closeOnce sync.Once
+	instanceID string
+	generation uint64
+	grantSlots chan struct{}
+	closeOnce  sync.Once
 }
 
 type slot struct {
@@ -219,6 +224,13 @@ func (s *Server) Start(ctx context.Context) error {
 		s.mu.Unlock()
 		return errors.New("bad_config")
 	}
+	id := make([]byte, 16)
+	if _, err := rand.Read(id); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	s.instanceID = hex.EncodeToString(id)
+	s.grantSlots = make(chan struct{}, 16)
 	s.started = true
 	if s.Log == nil {
 		s.Log = slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -265,7 +277,7 @@ func (s *Server) Start(ctx context.Context) error {
 		s.Close()
 		return errors.New("not_enrolled")
 	}
-	key, fp, err := s.readPin(nil)
+	key, fp, err := s.readPin(file.ControlPub, nil)
 	if err != nil {
 		s.Close()
 		return err
@@ -378,7 +390,7 @@ func (s *Server) Reload() error {
 		return errors.New("bad_source")
 	}
 	if f.ControlPub != "" {
-		key, fp, err := s.readPin(pinned)
+		key, fp, err := s.readPin(f.ControlPub, pinned)
 		if err != nil {
 			return err
 		}
@@ -498,6 +510,10 @@ func (s *Server) Sweep() {
 func (s *Server) ApplyGrant(uid int, frame []byte) error {
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
+	return s.applyGrantLocked(uid, frame)
+}
+
+func (s *Server) applyGrantLocked(uid int, frame []byte) error {
 	s.mu.Lock()
 	if s.stopped || s.ctx == nil {
 		s.mu.Unlock()
@@ -518,7 +534,7 @@ func (s *Server) ApplyGrant(uid int, frame []byte) error {
 		s.grantLog(err)
 		return err
 	}
-	if uid != os.Getuid() {
+	if uid != 0 && uid != os.Getuid() {
 		err := errors.New("peer_uid")
 		s.grantLog(err)
 		return err
@@ -531,6 +547,9 @@ func (s *Server) ApplyGrant(uid int, frame []byte) error {
 	if err := lease.Verify(pinned, &l, file.HostID, payload, s.now()); err != nil {
 		s.grantLog(err)
 		return err
+	}
+	if l.ExpiresUnix <= s.now().Unix() {
+		return errors.New("expired")
 	}
 	if s.nonces == nil {
 		err := errors.New("replay")
@@ -561,7 +580,13 @@ func (s *Server) ApplyGrant(uid int, frame []byte) error {
 		}
 		return nil
 	}
-	if err := s.applyLocked(svcs); err != nil {
+	timeout := time.Unix(l.ExpiresUnix, 0).Sub(s.now())
+	if timeout > 20*time.Second {
+		timeout = 20 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, timeout)
+	defer cancel()
+	if err := s.applyContext(ctx, svcs); err != nil {
 		s.grantLog(err)
 		return err
 	}
@@ -652,6 +677,12 @@ func (s *Server) applyServices(svcs []config.Service) error {
 }
 
 func (s *Server) applyLocked(svcs []config.Service) error {
+	ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
+	defer cancel()
+	return s.applyContext(ctx, svcs)
+}
+
+func (s *Server) applyContext(ctx context.Context, svcs []config.Service) error {
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
@@ -675,7 +706,6 @@ func (s *Server) applyLocked(svcs []config.Service) error {
 		svc config.Service
 	}
 	var keep []held
-	var replace []held
 	var fresh []config.Service
 	var remove []*slot
 	for key, sl := range old {
@@ -686,7 +716,7 @@ func (s *Server) applyLocked(svcs []config.Service) error {
 			if sameSocket(cur, want) {
 				keep = append(keep, held{key: key, sl: sl, svc: want})
 			} else {
-				replace = append(replace, held{key: key, sl: sl, svc: want})
+				return errors.New("restart_required")
 			}
 		} else {
 			remove = append(remove, sl)
@@ -719,7 +749,7 @@ func (s *Server) applyLocked(svcs []config.Service) error {
 			abortFresh()
 			return err
 		}
-		ln, pc, err := openService(s.ctx, svc)
+		ln, pc, err := openService(ctx, svc)
 		if err != nil {
 			abortFresh()
 			return err
@@ -740,6 +770,10 @@ func (s *Server) applyLocked(svcs []config.Service) error {
 		}
 		prepared = append(prepared, inplace{h: h, tlsCfg: tlsCfg})
 	}
+	if err := ctx.Err(); err != nil {
+		abortFresh()
+		return err
+	}
 	for _, p := range prepared {
 		s.updateInPlace(p.h.sl, p.h.svc, p.tlsCfg)
 	}
@@ -755,12 +789,15 @@ func (s *Server) applyLocked(svcs []config.Service) error {
 		}
 	}
 
-	for _, h := range replace {
-		s.replaceOne(h.key, h.sl, h.svc)
-	}
+	var stopping sync.WaitGroup
 	for _, sl := range remove {
-		s.removeSlot(sl)
+		stopping.Add(1)
+		go func() { defer stopping.Done(); s.removeSlot(sl) }()
 	}
+	stopping.Wait()
+	s.mu.Lock()
+	s.generation++
+	s.mu.Unlock()
 	return nil
 }
 
@@ -794,44 +831,6 @@ func (s *Server) updateInPlace(sl *slot, svc config.Service, tlsCfg *tls.Config)
 	}
 	s.byName[svc.Name] = sl
 	s.mu.Unlock()
-}
-
-func (s *Server) replaceOne(key string, sl *slot, svc config.Service) {
-	tlsCfg, tlsErr := prepTLS(svc)
-	epoch := s.detach(key, sl)
-	if err := sl.shutdown(); err != nil {
-		s.logCode(svc.Name, err)
-	}
-	if tlsErr != nil {
-		s.decision(svc.Name, "-", svc.Addr, string(policy.Deny), Code(tlsErr))
-		return
-	}
-	ln, pc, err := openService(s.ctx, svc)
-	if err != nil {
-		s.decision(svc.Name, "-", svc.Addr, string(policy.Deny), Code(err))
-		return
-	}
-	if s.install(key, svc, tlsCfg, ln, pc, epoch+1) == nil {
-		return
-	}
-}
-
-func (s *Server) detach(key string, sl *slot) uint64 {
-	s.mu.Lock()
-	if s.slots[key] == sl {
-		delete(s.slots, key)
-	}
-	s.mu.Unlock()
-	sl.mu.Lock()
-	epoch := sl.epoch
-	name := sl.name
-	sl.mu.Unlock()
-	s.mu.Lock()
-	if s.byName[name] == sl {
-		delete(s.byName, name)
-	}
-	s.mu.Unlock()
-	return epoch
 }
 
 func (s *Server) removeSlot(sl *slot) {
@@ -1059,13 +1058,7 @@ func (s *Server) openMetrics(f *config.File) error {
 	return nil
 }
 
-func (s *Server) readPin(existing ed25519.PublicKey) (ed25519.PublicKey, string, error) {
-	s.mu.Lock()
-	path := ""
-	if s.File != nil {
-		path = s.File.ControlPub
-	}
-	s.mu.Unlock()
+func (s *Server) readPin(path string, existing ed25519.PublicKey) (ed25519.PublicKey, string, error) {
 	if path == "" {
 		return nil, "", errors.New("not_enrolled")
 	}

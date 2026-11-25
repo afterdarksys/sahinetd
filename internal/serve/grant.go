@@ -1,7 +1,10 @@
 package serve
 
 import (
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"time"
@@ -11,7 +14,8 @@ import (
 
 // Threats: the grant socket is mode 0600. The peer uid is checked before the
 // frame is read. A peer that cannot be identified, or whose uid is not the
-// daemon uid, is refused. No response is written. The frame is not logged.
+// daemon uid, is refused. Root may deliver grants on behalf of the agent. Responses
+// contain only a result code and generation metadata; the frame is not logged.
 
 func (s *Server) openGrant(path string) error {
 	if path == "" {
@@ -47,7 +51,12 @@ func (s *Server) acceptGrant(ln net.Listener) {
 			s.logCode("grant", err)
 			return
 		}
-		go s.oneGrant(c)
+		select {
+		case s.grantSlots <- struct{}{}:
+			go func() { defer func() { <-s.grantSlots }(); s.oneGrant(c) }()
+		default:
+			_ = c.Close()
+		}
 	}
 }
 
@@ -66,7 +75,7 @@ func (s *Server) oneGrant(c net.Conn) {
 		s.logger().Info("grant", "decision", "peer_unidentified")
 		return
 	}
-	if uid != os.Getuid() {
+	if uid != 0 && uid != os.Getuid() {
 		s.logger().Info("grant", "decision", "peer_uid")
 		return
 	}
@@ -75,8 +84,26 @@ func (s *Server) oneGrant(c net.Conn) {
 		s.logger().Info("grant", "decision", Code(err))
 		return
 	}
-	if err := s.ApplyGrant(uid, frame); err != nil {
+	// Serialize the apply and its snapshot so another grant cannot change the receipt.
+	var result GrantResult
+	if s.applyMu.TryLock() {
+		err = s.applyGrantLocked(uid, frame)
+		result = s.grantResult(err)
+		s.applyMu.Unlock()
+	} else {
+		result = s.grantResult(errors.New("busy"))
+	}
+	// Application has a separate bounded window from reading the request.
+	_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	body, marshalErr := json.Marshal(result)
+	if marshalErr != nil {
 		return
+	}
+	response := make([]byte, 4+len(body))
+	binary.BigEndian.PutUint32(response[:4], uint32(len(body)))
+	copy(response[4:], body)
+	if err := writeFull(c, response); err != nil {
+		s.logCode("grant", err)
 	}
 }
 
@@ -90,4 +117,28 @@ func dirOf(path string) string {
 		}
 	}
 	return "."
+}
+
+// GrantResult is an observation of the daemon, not a signed authorization.
+// Generation is scoped to InstanceID and advances only when a table changes.
+type GrantResult struct {
+	Version     int    `json:"v"`
+	OK          bool   `json:"ok"`
+	Error       string `json:"error,omitempty"`
+	InstanceID  string `json:"instance_id"`
+	Generation  uint64 `json:"generation"`
+	TableSHA256 string `json:"table_sha256"`
+	ExpiresUnix int64  `json:"expires_unix"`
+	Listeners   int    `json:"listeners"`
+}
+
+func (s *Server) grantResult(err error) GrantResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	hash := ""
+	if s.hasHash {
+		hash = fmt.Sprintf("%x", s.tableHash)
+	}
+	return GrantResult{Version: 1, OK: err == nil, Error: Code(err), InstanceID: s.instanceID,
+		Generation: s.generation, TableSHA256: hash, ExpiresUnix: s.expires, Listeners: len(s.slots)}
 }

@@ -314,7 +314,7 @@ func parseID(s string) (int, error) {
 		return 0, errors.New("bad_id")
 	}
 	n, err := strconv.Atoi(s)
-	if err != nil || n < 0 {
+	if err != nil || !ValidID(n) {
 		return 0, errors.New("bad_id")
 	}
 	return n, nil
@@ -398,7 +398,7 @@ func validateRow(r *Row) error {
 	if r.Instances < 1 || r.Instances > 4096 {
 		return errors.New("bad_instances")
 	}
-	if r.UID < -1 || r.GID < -1 {
+	if (r.UID != -1 && !ValidID(r.UID)) || (r.GID != -1 && !ValidID(r.GID)) {
 		return errors.New("bad_id")
 	}
 	if (r.UID < 0) != (r.GID < 0) {
@@ -490,3 +490,6 @@ func fieldText(s string, max int) error {
 	}
 	return nil
 }
+
+// ValidID excludes the all-ones sentinel and IDs that truncate in Linux credentials.
+func ValidID(n int) bool { return n >= 0 && uint64(n) < uint64(1<<32-1) }

@@ -97,8 +97,15 @@ func (s *Server) proxyDatagram(ctx context.Context, v view, pc net.PacketConn, a
 		}
 		packet = append(hdr, payload...)
 	}
-	if v.svc.Idle > 0 {
-		if err := up.SetDeadline(time.Now().Add(v.svc.Idle)); err != nil && !ignorableClose(err) {
+	// A silent UDP upstream must not hold an instance indefinitely.
+	stop := context.AfterFunc(parent, func() { _ = up.Close() })
+	defer stop()
+	timeout := v.svc.Idle
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	{
+		if err := up.SetDeadline(time.Now().Add(timeout)); err != nil && !ignorableClose(err) {
 			s.logCode(v.svc.Name, err)
 			return
 		}

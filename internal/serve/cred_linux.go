@@ -7,12 +7,16 @@ import (
 	"syscall"
 
 	"github.com/afterdarksys/sinetd/internal/config"
+	"github.com/afterdarksys/sinetd/internal/lease"
 )
 
 func procAttr(svc config.Service) (*syscall.SysProcAttr, error) {
+	if svc.UID < -1 || svc.GID < -1 || (svc.UID < 0) != (svc.GID < 0) {
+		return nil, errors.New("drop_failed")
+	}
 	attr := &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	if svc.UID >= 0 {
-		if svc.GID < 0 {
+		if !lease.ValidID(svc.UID) || !lease.ValidID(svc.GID) {
 			return nil, errors.New("drop_failed")
 		}
 		attr.Credential = &syscall.Credential{

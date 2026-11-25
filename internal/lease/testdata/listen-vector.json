@@ -1,0 +1,15 @@
+{
+  "public_raw_b64": "0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=",
+  "host_id": "host-1",
+  "payload": "sinetd-listen-v1\nn=0\n",
+  "now_ms": 1800000000000,
+  "lease": {
+    "v": 1,
+    "host_id": "host-1",
+    "action": "listen",
+    "expires_unix": 1800000060,
+    "nonce_hex": "0f33854e6f9a1e59cb0988b84a1e656e",
+    "payload_sha256": "0fa9c9a4921a94e4ed4061043fe107693e203a2667b0b6399bcd01f6bdfc7d3f",
+    "signature": "s0V0FrSaz3WO7vXXo1DS6pKt5nTA/il5iR+15LOUCD1xiKQUvBCM25pN7Xx3YwrjUCCxzSsKO0fSx6wMcbTwBw=="
+  }
+}

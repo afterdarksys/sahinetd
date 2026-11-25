@@ -45,7 +45,7 @@ func knownCode(s string) bool {
 		"oversized", "payload_mismatch", "bad_signature", "replay", "bad_control_pubkey",
 		"control_pubkey_changed", "not_enrolled", "source_local", "peer_unidentified",
 		"peer_uid", "grant_path", "metrics_addr", "bad_table", "bad_order", "started",
-		"closed", "ready", "backend", "bad_key", "bad_addr":
+		"busy", "restart_required", "closed", "ready", "backend", "bad_key", "bad_addr":
 		return true
 	default:
 		return false

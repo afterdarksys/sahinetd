@@ -1,6 +1,6 @@
 # Listen lease
 
-sinetd accepts one grant at a time on its Unix socket. The socket path defaults to `/run/sinetd/grant.sock`, mode 0600. The peer uid must be the daemon uid. A peer that cannot be identified is refused. The daemon writes no response.
+sinetd accepts one grant at a time on its Unix socket. The socket path defaults to `/run/sinetd/grant.sock`, mode 0600. The peer uid must be the daemon uid or root. A peer that cannot be identified is refused. The daemon returns a framed apply receipt (below).
 
 The frame is a 4-byte big-endian length, then a JSON object. The length must be from 1 through 65536. The JSON is:
 
@@ -41,4 +41,53 @@ The payload is a canonical table. The header is `sinetd-listen-v1` and `n=<count
 
 Audit rows (`listen_grant`, `listen_renew`, `listen_apply`, `listen_reject`, `listen_lapse`) belong on the systemapi chain. This binary records accepts in its journal and on the loopback metrics listener.
 
-The `listen` action is not wired in systemapi. sinetd will refuse a grant until a control plane that signs `listen` is enrolled and pointed at this socket.
+The companion SystemAPI implementation signs `listen` grants only through its explicitly enabled administrative route. Configure matching host/key enrollment and the local delivery socket before enabling it.
+
+## Apply receipts (v1)
+
+An authenticated sender now reads one response with the same four-byte
+big-endian JSON length framing. The request format is unchanged. The daemon
+accepts its own uid or uid 0 (the privileged SystemAPI agent); all other peers
+are rejected before their frame is read. Socket mode remains 0600.
+
+```json
+{"v":1,"ok":true,"instance_id":"0123456789abcdef0123456789abcdef","generation":1,"table_sha256":"<64 lowercase hex digits>","expires_unix":1800000060,"listeners":1}
+```
+
+A refusal has `ok:false` and a stable `error` token, with the daemon's observed
+state in the remaining fields. No active fleet table means an empty hash and
+expiry zero. Generations are scoped to the random daemon `instance_id`, start
+at zero, and advance on an applied table or lease lapse. A same-table renewal
+updates expiry without advancing the generation. A receipt describes the apply
+instant; it is not a continuing health assertion or a signed authorization.
+
+Requests with an already elapsed expiry cannot open or renew listeners, even
+inside the verifier's clock-skew allowance. A consumed nonce cannot be retried;
+issue a fresh lease after any failed or uncertain delivery. An empty canonical
+table (`sinetd-listen-v1\nn=0\n`) explicitly closes every fleet listener.
+
+At most 16 grant connections are handled concurrently. Reading a frame has a
+five-second deadline; a competing apply returns `busy`. New listener binds
+share a 20-second context, shortened to the remaining authorization lifetime.
+Writing the receipt has a five-second deadline. Filesystem reads remain subject
+to the underlying filesystem. A missing response is an **unknown outcome**:
+the sender must not claim either successful application or rollback.
+
+New-address bind failures and validation failures leave the active generation
+in place. Changes to backend, TLS mode/certificate paths, or wait mode on an
+existing address currently return `restart_required` before changing anything.
+Policy/command updates and certificate-content reloads at unchanged paths still
+work in place. This conservative restriction replaces the old destructive
+replacement path, which could lose a listener and still return success.
+
+## SystemAPI delivery
+
+The companion SystemAPI implementation adds an opt-in
+`POST /api/v1/hosts/:id/listen` route and the `listen_apply` / `listen_result`
+agent frames. See SystemAPI `docs/sah-listen.md` for authentication, enablement,
+renewal, deployment and test instructions. The agent verifies the lease itself,
+then sinetd independently verifies it. Both must pin the same control key and
+host ID. The agent pins the local daemon's Unix peer uid with `--listen-uid`.
+
+`internal/lease/testdata/listen-vector.json` is a Node-issued public test
+vector, shared with the SystemAPI agent. It is not a deployment credential.

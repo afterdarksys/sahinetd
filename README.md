@@ -45,7 +45,7 @@ Production exec paths have to live under `/usr`. The sahinit unit's Landlock rea
 
 Grants arrive as one frame on the grant socket. See `docs/listen-lease.md`. A lease lives at most 300 seconds. The same table hash only extends the deadline. A lapsed lease closes the listeners and the process stays up. The next valid lease opens them. `source = "local"` is how the host keeps serving through that window.
 
-The `listen` action is not wired in systemapi. This daemon will not see a signed grant until that join exists.
+SystemAPI listen delivery is opt-in. Its agent forwards signed grants and reads apply receipts containing the daemon instance, table generation/hash, expiry and listener count. See `docs/listen-lease.md` and the companion SystemAPI `docs/sah-listen.md`.
 
 ## Postgres proxy
 
@@ -77,6 +77,8 @@ PROXY protocol v2 is written to the upstream. It is never parsed from the peer.
 
 ## Handoff limits
 
+UDP proxy requests default to a five-second response deadline when `idle` is omitted; cancelling a service also closes its outstanding upstream sockets.
+
 UDP `wait` peeks one datagram, applies the allow list to that peer, and then hands the socket to the child. Datagrams that arrive after the handoff are the child's.
 
 TCP `wait` hands the listening socket to the child. The parent cannot see later accepts. The allow list is checked only as "non-empty" before the handoff. Unix sockets cannot use `wait`, because the parent must accept to read the peer uid.
@@ -86,3 +88,5 @@ TCP `wait` hands the listening socket to the child. The parent cannot see later 
 The steady-state supervisor is sahinit. `units/sinetd.json` runs `/usr/local/sbin/sinetd` as uid 65532, with `net_bind_service`, `no_new_privs`, read-only `/etc/sinetd` and `/usr`, and read-write `/run/sinetd`. sahinit has no reload operation and no socket activation. sinetd binds its own sockets. The agent pushes listen grants to sinetd's socket.
 
 Logs are one structured line per decision on stderr: service, peer, local, decision, backend, and for exec the exit status and duration. Payloads, keys, and tokens are not logged. Metrics, when configured, listen on loopback TCP or a mode 0600 Unix socket and speak Prometheus text.
+
+Reloads that change an existing address's backend, TLS mode/certificate paths, or wait mode return `restart_required` and preserve the running generation. In-place policy/command changes and certificate-content reloads remain supported.

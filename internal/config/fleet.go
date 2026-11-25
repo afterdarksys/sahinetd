@@ -52,6 +52,9 @@ func Materialize(rows []lease.Row, certDir, upstreamRoot string) ([]Service, err
 }
 
 func materializeOne(row lease.Row, certDir, upstreamRoot string) (Service, error) {
+	if (row.UID != -1 && !lease.ValidID(row.UID)) || (row.GID != -1 && !lease.ValidID(row.GID)) || (row.UID < 0) != (row.GID < 0) {
+		return Service{}, errors.New("bad_id")
+	}
 	if !nameOK(row.Name) {
 		return Service{}, errors.New("bad_name")
 	}
