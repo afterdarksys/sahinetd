@@ -660,14 +660,30 @@ func (s *Server) MetricsText() string {
 }
 
 // WritePID creates path mode 0644 containing pid.
+// WritePID writes pid to path through a fresh temporary file renamed into
+// place, so a symlink or another file planted at path is replaced, never
+// written through (review 1 L7).
 func WritePID(path string, pid int) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, []byte(strconv.Itoa(pid)+"\n"), 0o644); err != nil {
+	tmp, err := os.CreateTemp(dir, ".pid-*")
+	if err != nil {
 		return err
 	}
-	return os.Chmod(path, 0o644)
+	name := tmp.Name()
+	_, werr := tmp.WriteString(strconv.Itoa(pid) + "\n")
+	cerr := tmp.Chmod(0o644)
+	if err := errors.Join(werr, cerr, tmp.Close()); err != nil {
+		os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		os.Remove(name)
+		return err
+	}
+	return nil
 }
 
 func (s *Server) applyServices(svcs []config.Service) error {

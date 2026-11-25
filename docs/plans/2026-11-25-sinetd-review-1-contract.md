@@ -12,9 +12,9 @@ The usual loop applies: build as local commits, adversarial review, fix, verify 
 
 | Batch | Contents | State |
 | --- | --- | --- |
-| A | H2, M3, M4, M5 (local part), L6 to L9, I10, the untested checks | built on this branch |
+| A | H2, M3, M4, L6 to L9, I10, the untested checks | built on this branch |
 | P | H1, the privilege model, with points 1 and 2 below | **waiting on Ryan's decision** |
-| B | M5 (signed order), with point 3 | cross-repo: sinetd plus systemapi.io `feat/sinetd-listen` |
+| B | M5 (signed order and restart replay), with point 3 | cross-repo: sinetd plus systemapi.io `feat/sinetd-listen` |
 
 ## Decision for Ryan (blocks batch P)
 
@@ -111,7 +111,7 @@ Tests:
 - the table parser refuses the same rows;
 - `debug` output for both kinds.
 
-### M5 (reproduced): lease order is not enforced. Local part in batch A, signed part in batch B.
+### M5 (reproduced): lease order is not enforced. Batch B.
 
 Where: `serve/serve.go:573-596`, `lease/lease.go:186-218`.
 
@@ -120,14 +120,14 @@ What happens:
 - a same-table renewal with a shorter expiry shortens the deadline;
 - the nonce cache is memory-only, so after a restart everything signed in the last 300 s replays.
 
-**Batch A (local):**
-- The daemon keeps a high-water `expires_unix` and the nonces seen, until each expires, in `/run/sinetd/lease-state`. It writes the file to a temp file, fsyncs, renames, and fsyncs the directory.
-- A lease whose `expires_unix` is below the high-water mark is refused `lease_stale`. A same-table renewal never lowers the deadline.
-- After a restart the file is read first. A file that is missing or unreadable means the daemon waits out the 300 s window before applying any fleet lease (`lease_state_cold`). It never accepts silently.
+**Why it is not fixed locally.** In the rollback probe, the stale lease has the *later* expiry, so a local high-water mark on `expires_unix` cannot tell the two leases apart. The same mark would also refuse a control plane that legitimately renews with a shorter ttl (systemapi lets the caller choose 30 to 300 s). Only a signed order fixes it.
 
-Tests: the reviewer's `TestProbeRollback` and `TestProbeRenewShortens` assert refusal and a deadline that is never lowered. A restart test replays a lease and sees it refused.
+**Batch B:**
+- The canonical lease gains a per-host monotonic `seq` issued by the control plane, signed with the rest. sinetd refuses a `seq` at or below its high-water mark (`lease_stale`).
+- The high-water mark is persisted in the daemon's state file (temp file, fsync, rename, directory fsync). A missing or unreadable file means the daemon waits out the 300 s lease window before it applies any fleet lease (`lease_state_cold`). That closes restart replay without persisting nonces.
+- This changes the listen vector in both repositories. It is built on systemapi.io `feat/sinetd-listen` (point 3) together with sinetd. The state file's location depends on the H1 decision, which settles where a child cannot write.
 
-**Batch B (signed):** the canonical lease gains a signed `issued_unix` and a per-host monotonic `seq` issued by the control plane. sinetd refuses a `seq` at or below its high-water mark. This changes the listen vector in both repositories and is built on systemapi.io `feat/sinetd-listen` (point 3) together with sinetd.
+Tests: the reviewer's `TestProbeRollback` and `TestProbeRenewShortens` assert refusal. A restart test replays a lease and sees it refused.
 
 ### L6 (reproduced): sahinit's ready fd leaks into every exec child
 
@@ -143,7 +143,7 @@ Where: `cmd/sinetd/main.go:182-192`, `serve/serve.go:662-671`.
 
 Fix:
 - **WritePID** writes a temp file with `O_CREAT|O_EXCL|O_NOFOLLOW` 0644, then renames it into place.
-- **reload** opens the pid file `O_NOFOLLOW` and requires a regular file owned by root or the effective uid. On Linux, `/proc/<pid>/exe` must be the running sinetd binary (compared by `os.SameFile` with `/proc/self/exe`), otherwise `pid_mismatch`.
+- **reload** reads the pid file with `ReadTrusted`: `O_NOFOLLOW`, a regular file owned by root or the effective uid, not group- or other-writable. On Linux, `/proc/<pid>/exe` must be the same file as `/proc/self/exe` (`os.SameFile`), otherwise `pid_mismatch`. So reload must run from the same installed binary as the daemon.
 
 Tests: a symlinked pid file is refused, and a pid that is not sinetd is refused (Linux).
 

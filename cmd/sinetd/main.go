@@ -179,14 +179,21 @@ func decide(f *config.File, name, peer string) (string, error) {
 	return "deny", nil
 }
 
+// signalPID sends SIGHUP to the pid in path. The file must be a regular
+// file, not a symlink, owned by root or the effective uid and not group- or
+// other-writable, and on Linux the pid must be running this sinetd binary
+// (pid_mismatch), so a planted pid file cannot aim the signal elsewhere.
 func signalPID(path string) error {
-	b, err := os.ReadFile(path)
+	b, err := config.ReadTrusted(path, 64)
 	if err != nil {
 		return err
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
 	if err != nil || pid <= 1 {
 		return errors.New("bad_config")
+	}
+	if err := samePrograms(pid); err != nil {
+		return err
 	}
 	return syscall.Kill(pid, syscall.SIGHUP)
 }
