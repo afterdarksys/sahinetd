@@ -112,6 +112,13 @@ func TestKeyLayoutsMatchDaemon(t *testing.T) {
 		if (check == "") != c.ok || (run == "") != c.ok {
 			t.Errorf("%s: check as root %q, run as 65532 %q, want accepted=%v", name, check, run, c.ok)
 		}
+		if c.uid == 0 && c.gid == 0 && c.mode == 0o640 {
+			// A daemon whose own group is 0 still may not read a key
+			// through group root.
+			if _, err := readSecretAs(key, maxCert, 65532, 0); tok(err) != "key_perm" {
+				t.Errorf("%s for a daemon in group 0: %v", name, err)
+			}
+		}
 		if c.uid == 0 && c.gid == 0 && c.mode == 0o600 {
 			// Without run_as, check as root speaks for a root daemon,
 			// which can read this key; that is why run_as exists.
