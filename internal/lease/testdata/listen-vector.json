@@ -1,15 +1,17 @@
 {
   "public_raw_b64": "0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=",
   "host_id": "host-1",
-  "payload": "sinetd-listen-v1\nn=0\n",
+  "payload": "sinetd-listen-v2\nseq=1800000000000000\nn=1\nname=proxy\nproto=tcp\nbind=loopback\nport=18080\nbackend=proxy\nuid=-\ngid=-\nwait=0\ninstances=4\ncps=-\nidle=5\nstderr=socket\ntls=0\nproxy_protocol=off\ncert_sha256=-\nkey_sha256=-\nclient_ca_sha256=-\nargv=0\nupstream=127.0.0.1:9\nallow=1\n127.0.0.0/8\n",
   "now_ms": 1800000000000,
+  "seq": 1800000000000000,
+  "table_v1": "sinetd-listen-v1\nn=1\nname=proxy\nproto=tcp\nbind=loopback\nport=18080\nbackend=proxy\nuid=-\ngid=-\nwait=0\ninstances=4\ncps=-\nidle=5\nstderr=socket\ntls=0\nproxy_protocol=off\ncert_sha256=-\nkey_sha256=-\nclient_ca_sha256=-\nargv=0\nupstream=127.0.0.1:9\nallow=1\n127.0.0.0/8\n",
   "lease": {
     "v": 1,
     "host_id": "host-1",
     "action": "listen",
-    "expires_unix": 1800000060,
+    "expires_unix": 1800000300,
     "nonce_hex": "0f33854e6f9a1e59cb0988b84a1e656e",
-    "payload_sha256": "0fa9c9a4921a94e4ed4061043fe107693e203a2667b0b6399bcd01f6bdfc7d3f",
-    "signature": "s0V0FrSaz3WO7vXXo1DS6pKt5nTA/il5iR+15LOUCD1xiKQUvBCM25pN7Xx3YwrjUCCxzSsKO0fSx6wMcbTwBw=="
+    "payload_sha256": "344d04d4303ec10dd6aef57badfcab6957a93bc7624a04fac93c4d749e9b7eda",
+    "signature": "5CT3bBbKfa9BuaLiFyIIkzN6tqdXNq+iZIMl+y8clFRF2xvnOeJefJe+rKFGsdwkL0qQyT/Wl6FDZjBObk1fBA=="
   }
 }
