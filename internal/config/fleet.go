@@ -55,6 +55,10 @@ func materializeOne(row lease.Row, certDir, upstreamRoot string) (Service, error
 	if (row.UID != -1 && !lease.ValidID(row.UID)) || (row.GID != -1 && !lease.ValidID(row.GID)) || (row.UID < 0) != (row.GID < 0) {
 		return Service{}, errors.New("bad_id")
 	}
+	// A signed row never asks for root (review 1 I10).
+	if row.UID == 0 || row.GID == 0 {
+		return Service{}, errors.New("root_refused")
+	}
 	if !nameOK(row.Name) {
 		return Service{}, errors.New("bad_name")
 	}

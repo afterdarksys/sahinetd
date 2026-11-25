@@ -170,9 +170,9 @@ Where: `lease/table.go:401,494`, `config/fleet.go:55`.
 
 Fix:
 - `Materialize` refuses uid 0 and gid 0 (`root_refused`).
-- A fleet row's command must live under `/usr` (the README's production rule), otherwise `command_path`.
+- The command path is left to the sandbox: under sahinit's Landlock read set only `/usr` executes. A signed path rule would need a configurable root, and is not added here.
 
-Test: rows with uid 0, gid 0 and `/bin/sh` are refused.
+Test: rows with uid 0 and with gid 0 are refused.
 
 ### Untested checks: each gets a test that fails when the check is removed
 
