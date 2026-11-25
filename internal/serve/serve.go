@@ -45,9 +45,10 @@ type Server struct {
 	metrics *metrics.Reg
 	pinned  ed25519.PublicKey
 	nonces  *lease.Nonces
-	// nonceFile persists nonces; until coldUntil every lease is refused.
+	// nonceFile persists nonces. coldFloor is non-zero while the daemon is
+	// cold: a lease expiring at or before it is refused (see loadNonces).
 	nonceFile string
-	coldUntil time.Time
+	coldFloor int64
 	denies    denyLog
 
 	applyMu sync.Mutex
@@ -580,9 +581,12 @@ func (s *Server) applyGrantLocked(uid int, frame []byte) error {
 		return errors.New("expired")
 	}
 	s.mu.Lock()
-	coldUntil, nonceFile := s.coldUntil, s.nonceFile
+	coldFloor, nonceFile := s.coldFloor, s.nonceFile
 	s.mu.Unlock()
-	if s.now().Before(coldUntil) {
+	// Cold: an earlier instance may have consumed this lease, unless it
+	// expires after coldFloor (loadNonces). Refused before the nonce is
+	// spent.
+	if coldFloor != 0 && l.ExpiresUnix <= coldFloor {
 		err := errors.New("lease_state_cold")
 		s.grantLog(err)
 		return err
@@ -598,11 +602,23 @@ func (s *Server) applyGrantLocked(uid int, frame []byte) error {
 		return err
 	}
 	// The nonce is on disk before the lease takes effect, so a restart
-	// cannot replay it. A failed write refuses the lease.
-	if err := writeNonceState(nonceFile, state); err != nil {
-		err = fmt.Errorf("lease_state: %w", err)
-		s.grantLog(err)
-		return err
+	// cannot replay it. A failed write refuses the lease. While cold the
+	// file is left missing or malformed and the nonce stays in memory: a
+	// restart is then cold again with a later floor, which covers every
+	// lease this instance consumed. Once now reaches coldFloor every lease
+	// an earlier instance consumed has expired, so the full set is written
+	// and the daemon is warm.
+	if coldFloor == 0 || s.now().Unix() >= coldFloor {
+		if err := writeNonceState(nonceFile, state); err != nil {
+			err = fmt.Errorf("lease_state: %w", err)
+			s.grantLog(err)
+			return err
+		}
+		if coldFloor != 0 {
+			s.mu.Lock()
+			s.coldFloor = 0
+			s.mu.Unlock()
+		}
 	}
 	rows, err := lease.Parse(payload)
 	if err != nil {
@@ -731,10 +747,16 @@ func WritePID(path string, pid int) error {
 }
 
 // loadNonces restores the nonces an earlier instance consumed. A missing,
-// unreadable or malformed file makes this instance cold: it refuses every
-// lease (lease_state_cold) until MaxTTL has passed since start, by when
-// every lease an earlier instance could have consumed has expired. A cold
-// instance writes no file, so a restart while cold stays cold.
+// unreadable or malformed file makes this instance cold, with floor
+// startUnix + MaxTTL, where startUnix is now.Unix() here. An earlier
+// instance consumed any lease at some wall time t0 <= start, and lease.Verify
+// refused an expiry past floor(t0) + MaxTTL (its only upper bound; the Skew
+// allowance is for past expiries only), and floor(t0) <= startUnix. So a
+// lease expiring after the floor was never consumed before, and one at or
+// before it is refused (lease_state_cold). This assumes the wall clock did
+// not step back between t0 and start, the same clock lease expiry uses, and
+// that the earlier instance ran this Verify (MaxTTL 300 s). A fresh 300 s
+// lease is accepted about a second after start; a shorter one waits.
 func (s *Server) loadNonces(path string) {
 	now := s.now()
 	body, err := config.ReadTrusted(path, lease.MaxNonceState)
@@ -744,7 +766,7 @@ func (s *Server) loadNonces(path string) {
 	s.mu.Lock()
 	s.nonceFile = path
 	if err != nil {
-		s.coldUntil = now.Add(lease.MaxTTL)
+		s.coldFloor = now.Unix() + int64(lease.MaxTTL.Seconds())
 	}
 	s.mu.Unlock()
 	if err != nil {
@@ -752,7 +774,7 @@ func (s *Server) loadNonces(path string) {
 		if errors.Is(err, os.ErrNotExist) {
 			reason = "missing"
 		}
-		s.logger().Info("nonces", "decision", "lease_state_cold", "reason", reason, "until", now.Add(lease.MaxTTL).Unix())
+		s.logger().Info("nonces", "decision", "lease_state_cold", "reason", reason, "floor", now.Unix()+int64(lease.MaxTTL.Seconds()))
 	}
 }
 

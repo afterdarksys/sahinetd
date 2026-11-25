@@ -18,7 +18,7 @@ Fields:
 
 - `host_id` must match the daemon's enrolled host. The compare is constant time. A different length does not match.
 - `expires_unix` may be up to 30 seconds in the past and at most 300 seconds ahead of the daemon clock.
-- `nonce_hex` is 32 lowercase hex characters. The daemon remembers a nonce for about 10 minutes in memory, and until its lease's expiry in `nonce_file`, only after the lease verifies, and writes it there before the lease takes effect. A replay is refused, after a restart too. A daemon that starts without a readable, well-formed `nonce_file` refuses every lease for 300 seconds (`lease_state_cold`); a nonce it cannot write refuses the lease (`lease_state`).
+- `nonce_hex` is 32 lowercase hex characters. The daemon remembers a nonce for about 10 minutes in memory, and until its lease's expiry in `nonce_file`, only after the lease verifies, and writes it there before the lease takes effect. A replay is refused, after a restart too. A daemon that starts without a readable, well-formed `nonce_file` refuses any lease expiring within 300 seconds of its start (`lease_state_cold`) and accepts a later-expiring one; a nonce it cannot write refuses the lease (`lease_state`).
 - `payload_sha256` is the hex SHA-256 of the ASCII bytes `listen\n` followed by the canonical table.
 - `signature` is the base64 of an Ed25519 signature over the canonical lease text:
 

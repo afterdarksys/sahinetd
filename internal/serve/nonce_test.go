@@ -87,11 +87,28 @@ func TestNonceSurvivesRestart(t *testing.T) {
 	}
 }
 
-// Hardening: a missing, malformed or symlinked state file makes the daemon
-// cold. Every lease is lease_state_cold, and no file is written, so a
-// restart while cold stays cold, until MaxTTL has passed since start; then
-// a lease applies and its nonce is written.
+func (n *nonceFleet) frameExp(t *testing.T, nonce string, exp int64) []byte {
+	t.Helper()
+	return grantFrame(t, n.priv, n.table, exp, nonce)
+}
+
+func sameEntry(t *testing.T, path string, before os.FileInfo) {
+	t.Helper()
+	after, _ := os.Lstat(path)
+	if (before == nil) != (after == nil) || before != nil && !os.SameFile(before, after) {
+		t.Fatal("a cold daemon wrote the state file")
+	}
+}
+
+// Recheck 2, item 1: a missing, malformed, writable or symlinked state
+// file makes the daemon cold with floor startUnix + MaxTTL. A lease
+// expiring at the floor is lease_state_cold and spends no nonce; one
+// expiring a second later (possible a second after start) applies, its
+// nonce kept in memory only, so the file is not written and a restart is
+// cold again. Once now reaches the floor a lease's nonce is written and
+// the daemon is warm.
 func TestNonceColdStart(t *testing.T) {
+	floorTTL := int64(lease.MaxTTL.Seconds())
 	for name, prep := range map[string]func(t *testing.T, path string){
 		"missing":   func(*testing.T, string) {},
 		"malformed": func(t *testing.T, p string) { writeMode(t, p, []byte("sinetd-nonces/1\nnope\n"), 0o600) },
@@ -109,34 +126,55 @@ func TestNonceColdStart(t *testing.T) {
 			prep(t, path)
 			before, _ := os.Lstat(path)
 			nf := nonceFixture(t, path)
+			start := nf.clock.Load()
 			s := nf.start(t)
-			if err := s.ApplyGrant(os.Getuid(), nf.frame(t, strings.Repeat("e", 32))); code(err) != "lease_state_cold" {
-				t.Fatalf("cold lease: %v", err)
+			atFloor := strings.Repeat("e", 32)
+			if err := s.ApplyGrant(os.Getuid(), nf.frameExp(t, atFloor, start+floorTTL)); code(err) != "lease_state_cold" {
+				t.Fatalf("expiry at the floor: %v", err)
 			}
-			after, _ := os.Lstat(path)
-			if (before == nil) != (after == nil) || before != nil && !os.SameFile(before, after) {
-				t.Fatal("a cold daemon wrote the state file")
-			}
-			s.Close()
-			nf.clock.Add(int64(lease.MaxTTL.Seconds()) - 1)
-			s = nf.start(t)
-			if err := s.ApplyGrant(os.Getuid(), nf.frame(t, strings.Repeat("f", 32))); code(err) != "lease_state_cold" {
-				t.Fatalf("restarted while cold: %v", err)
-			}
-			nf.clock.Add(int64(lease.MaxTTL.Seconds()) - 1)
-			if err := s.ApplyGrant(os.Getuid(), nf.frame(t, strings.Repeat("f", 32))); code(err) != "lease_state_cold" {
-				t.Fatalf("one second before the window ends: %v", err)
+			if err := s.nonces.Remember(atFloor, time.Unix(start, 0)); err != nil {
+				t.Fatalf("a cold refusal spent the nonce: %v", err)
 			}
 			nf.clock.Add(1)
-			if err := s.ApplyGrant(os.Getuid(), nf.frame(t, strings.Repeat("f", 32))); err != nil {
-				t.Fatalf("after the window: %v", err)
+			if err := s.ApplyGrant(os.Getuid(), nf.frameExp(t, strings.Repeat("e", 31)+"1", start+floorTTL)); code(err) != "lease_state_cold" {
+				t.Fatalf("expiry at the floor, a second later: %v", err)
+			}
+			past := nf.frameExp(t, strings.Repeat("a", 32), start+floorTTL+1)
+			if err := s.ApplyGrant(os.Getuid(), past); err != nil {
+				t.Fatalf("expiry a second past the floor: %v", err)
+			}
+			if s.LocalAddr("echo") == nil {
+				t.Fatal("the lease past the floor opened nothing")
+			}
+			if err := s.ApplyGrant(os.Getuid(), past); code(err) != "replay" {
+				t.Fatalf("replayed in the same instance: %v", err)
+			}
+			sameEntry(t, path, before)
+
+			s.Close()
+			nf.clock.Add(10)
+			restart := nf.clock.Load()
+			s = nf.start(t)
+			if err := s.ApplyGrant(os.Getuid(), past); code(err) != "lease_state_cold" {
+				t.Fatalf("a lease from before the restart, replayed while cold: %v", err)
+			}
+			sameEntry(t, path, before)
+
+			nf.clock.Store(restart + floorTTL)
+			warm := strings.Repeat("f", 32)
+			if err := s.ApplyGrant(os.Getuid(), nf.frame(t, warm)); err != nil {
+				t.Fatalf("at the floor: %v", err)
 			}
 			body, err := os.ReadFile(path)
-			if err != nil || !strings.Contains(string(body), strings.Repeat("f", 32)) {
-				t.Fatalf("state after the window: %q %v", body, err)
+			if err != nil || !strings.Contains(string(body), warm) {
+				t.Fatalf("state once warm: %q %v", body, err)
 			}
 			if st, err := os.Lstat(path); err != nil || !st.Mode().IsRegular() {
 				t.Fatal("state file not replaced by a regular file")
+			}
+			later := strings.Repeat("f", 31) + "1"
+			if err := s.ApplyGrant(os.Getuid(), nf.frameExp(t, later, nf.clock.Load()+5)); err != nil {
+				t.Fatalf("a short lease once warm: %v", err)
 			}
 		})
 	}
