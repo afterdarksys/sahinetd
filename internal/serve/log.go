@@ -98,6 +98,27 @@ func (d *denyLog) allow(service string, now time.Time) (bool, int) {
 	return true, n
 }
 
+// flush returns, and clears, the count left out for each service whose
+// last refusal line is at least a second old, so the count of a flood that
+// stopped is still logged (by the sweep loop) instead of waiting for the
+// next refusal. The flush counts as that service's line.
+func (d *denyLog) flush(now time.Time) map[string]int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out map[string]int
+	for svc, n := range d.held {
+		if n == 0 || now.Sub(d.last[svc]) < time.Second {
+			continue
+		}
+		if out == nil {
+			out = map[string]int{}
+		}
+		out[svc] = n
+		d.held[svc], d.last[svc] = 0, now
+	}
+	return out
+}
+
 func (s *Server) decision(service, peer, local, decision, backend string) {
 	if s.metrics != nil {
 		s.metrics.Add(service, decision)

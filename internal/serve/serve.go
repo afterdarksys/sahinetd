@@ -369,8 +369,17 @@ func (s *Server) sweepLoop() {
 		case <-s.ctx.Done():
 			return
 		case <-t.C:
-			s.Sweep()
+			s.tick()
 		}
+	}
+}
+
+// tick is one sweepLoop step: lapse an expired lease, then log the count of
+// refusal lines left out for any service whose flood has stopped.
+func (s *Server) tick() {
+	s.Sweep()
+	for svc, n := range s.denies.flush(s.now()) {
+		s.logger().Info("decision", "service", svc, "decision", "suppressed", "suppressed", n)
 	}
 }
 
