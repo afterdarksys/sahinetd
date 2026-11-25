@@ -539,6 +539,12 @@ Tests (Linux, root, caps fixture; the fixture now lists 70001 and 70002 in the s
 
 Not done: the capability drop stays on the exec thread only (`capset` is per thread, and with cgo there is no all-threads form); the other threads keep the daemon's caps for the few microseconds until the exec ends them, under the service's uid, non-dumpable.
 
+### Q3 (test): "service-uid processes left" counted zombies
+
+`serviceProcs` counted every `/proc` entry of the uid, zombies included. A child the daemon killed and a dying daemon never reaped is reparented to PID 1; in a container whose PID 1 does not reap (`docker exec` into `sleep infinity`, no `--init`) it stays a zombie and failed every later test's check. It now skips state `Z`, so the suite no longer depends on a reaping init.
+
+Checked in a privileged container with `sleep infinity` as PID 1 and no `--init`: with the old function, after one earlier run left a zombie, `TestPrivilegeIdleChildDies`, `TestPrivilegeRemovedWaitServiceEnds`, `TestPrivilegeUDPWaitRegates` and `TestPrivilegeSIGTERMLeavesNoChild` fail with that zombie's pid; with the new one the whole package passes with zombies present. Reaping instead was declined: a test process that reaps unknown children (a subreaper calling `wait4(-1)`) would steal the exits of its own `exec.Cmd`s.
+
 ## Integration points (raised before the review)
 
 1. **Caps under sahinit.** This is the decision above, and it is folded into batch P.

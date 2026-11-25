@@ -21,7 +21,9 @@ import (
 // Batch P recheck 1: the daemon (65532, no CAP_KILL) must still be able to
 // kill its children, which run as another uid.
 
-// serviceProcs lists the pids whose real uid is uid.
+// serviceProcs lists the live pids whose real uid is uid. A zombie is not
+// counted: a child the daemon killed and that a dead daemon never reaped
+// is reparented, and outside a container init nobody reaps it.
 func serviceProcs(uid int) []int {
 	ents, _ := os.ReadDir("/proc")
 	var out []int
@@ -34,12 +36,19 @@ func serviceProcs(uid int) []int {
 		if err != nil {
 			continue
 		}
+		zombie, match := false, false
 		for _, l := range strings.Split(string(b), "\n") {
+			if v, ok := strings.CutPrefix(l, "State:"); ok {
+				zombie = strings.HasPrefix(strings.TrimSpace(v), "Z")
+			}
 			if v, ok := strings.CutPrefix(l, "Uid:"); ok {
 				if f := strings.Fields(v); len(f) > 0 && f[0] == strconv.Itoa(uid) {
-					out = append(out, pid)
+					match = true
 				}
 			}
+		}
+		if match && !zombie {
+			out = append(out, pid)
 		}
 	}
 	return out
