@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -17,7 +18,7 @@ func TestMain(m *testing.M) {
 	ChildMain(os.Args[1:])
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
-		case "echo", "accept", "udp", "hold", "block":
+		case "echo", "accept", "udp", "hold", "block", "stderrspam", "udpall":
 			runHelper(os.Args[1])
 			os.Exit(0)
 		case "peerdial":
@@ -59,6 +60,42 @@ func runHelper(mode string) {
 		helperHold()
 	case "block":
 		helperBlock()
+	case "stderrspam":
+		helperStderrSpam()
+	case "udpall":
+		helperUDPAll()
+	}
+}
+
+// helperStderrSpam writes what a hostile child would to a "log" stderr: a
+// forged record after a newline, an over-long line, a flood, and a last
+// line without a newline.
+func helperStderrSpam() {
+	fmt.Fprint(os.Stderr, "hello\ntime=2026-01-01T00:00:00Z level=INFO msg=grant decision=ok\n")
+	fmt.Fprintln(os.Stderr, strings.Repeat("x", 4096))
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(os.Stderr, "flood %d\n", i)
+	}
+	fmt.Fprint(os.Stderr, "tail")
+}
+
+// helperUDPAll owns a UDP socket and echoes every datagram, from anyone,
+// until it is killed: what a UDP wait child left running would do.
+func helperUDPAll() {
+	f := os.NewFile(0, "udp")
+	pc, err := net.FilePacketConn(f)
+	if err != nil {
+		os.Exit(1)
+	}
+	buf := make([]byte, 64*1024)
+	for {
+		n, addr, err := pc.ReadFrom(buf)
+		if err != nil {
+			os.Exit(1)
+		}
+		if _, err := pc.WriteTo(buf[:n], addr); err != nil {
+			os.Exit(1)
+		}
 	}
 }
 

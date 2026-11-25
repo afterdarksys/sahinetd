@@ -11,6 +11,7 @@
     "no_new_privs": true,
     "read_only_paths": ["/etc/sinetd", "/usr"],
     "read_write_paths": ["/run/sinetd"],
+    "socket_paths": ["/run/sinetd"],
     "caps": ["net_bind_service", "setuid", "setgid"],
     "setuid_to": [70001, 70002, 70003, 70004],
     "setgid_to": [70001, 70002, 70003, 70004]

@@ -20,50 +20,69 @@ import (
 // directory, with no group or other write, and every parent up to / must
 // be owned by root or the daemon with no group or other write unless it is
 // sticky (as /tmp is), where no other user can rename or remove what the
-// daemon owns. A missing directory is created mode 0700, its parent
-// already checked. It does not check the files inside: the daemon writes
-// them 0600 (0644 for the pid file) by temp file and rename. It does not
-// stop root, or a process running as the daemon's uid, which is no child.
+// daemon owns. Symlinks in the parent path are resolved once, the
+// resolved directories are the ones checked, and the caller uses the
+// resolved path from then on, so a link swapped after the check (the nonce
+// file is rewritten on every grant) redirects nothing. The directory itself
+// must not be a link. A missing directory is created mode 0700 where the
+// daemon can create it; under sahinit it cannot (the Landlock helper opens
+// every read_write and socket path before the start), so /run/sinetd must
+// exist first, made by the host's boot (tmpfiles) as the daemon's. It does
+// not check the files inside: the daemon writes them 0600 (0644 for the pid
+// file) by temp file and rename. It does not stop root, or a process
+// running as the daemon's uid, which is no child.
 
-// checkStateDir checks, or creates, the directory a daemon state path lives in.
-func checkStateDir(dir string) error {
+// checkStateDir checks, or creates, the directory a daemon state path lives
+// in, and returns it with every symlink resolved: callers use that path.
+func checkStateDir(dir string) (string, error) {
 	if dir == "" || !filepath.IsAbs(dir) {
-		return errors.New("state_dir")
+		return "", errors.New("state_dir")
 	}
 	dir = filepath.Clean(dir)
 	euid := uint32(os.Geteuid())
 	parent, err := filepath.EvalSymlinks(filepath.Dir(dir))
 	if err != nil {
-		return fmt.Errorf("state_dir: %w", err)
+		return "", fmt.Errorf("state_dir: %w", err)
 	}
 	for p := parent; ; p = filepath.Dir(p) {
 		st, err := lstatDir(p)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if st.Uid != 0 && st.Uid != euid {
-			return fmt.Errorf("state_dir: %s owner", p)
+			return "", fmt.Errorf("state_dir: %s owner", p)
 		}
 		if st.Mode&0o022 != 0 && st.Mode&syscall.S_ISVTX == 0 {
-			return fmt.Errorf("state_dir: %s writable", p)
+			return "", fmt.Errorf("state_dir: %s writable", p)
 		}
 		if p == "/" || p == "." {
 			break
 		}
 	}
+	dir = filepath.Join(parent, filepath.Base(dir))
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("state_dir: %w", err)
+			return "", fmt.Errorf("state_dir: %w", err)
 		}
 	}
 	st, err := lstatDir(dir)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if st.Uid != euid || st.Mode&0o022 != 0 {
-		return fmt.Errorf("state_dir: %s owner or mode", dir)
+		return "", fmt.Errorf("state_dir: %s owner or mode", dir)
 	}
-	return nil
+	return dir, nil
+}
+
+// stateFile is path in its checked state directory, with that
+// directory's symlinks resolved.
+func stateFile(path string) (string, error) {
+	dir, err := checkStateDir(filepath.Dir(path))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, filepath.Base(path)), nil
 }
 
 // lstatDir stats p without following a final symlink and requires a directory.

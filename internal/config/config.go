@@ -489,6 +489,12 @@ func buildService(rs rawService, def rawDefaults, f *File) (Service, error) {
 		if err := DropRule(svc, f.Policy(int(duid), int(dgid))); err != nil {
 			return Service{}, err
 		}
+		// A unix listener admits only a peer with the daemon's uid. No child
+		// has it any more, so outside the lab only a root daemon (peer root)
+		// can be reached. An explicit peer_uids list is the later design.
+		if svc.Proto == "unix" && !f.LabExecAsDaemon && duid != 0 {
+			return Service{}, errors.New("unix_unreachable")
+		}
 	}
 	return svc, nil
 }

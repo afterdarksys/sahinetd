@@ -104,6 +104,23 @@ func TestDropRuleAtLoad(t *testing.T) {
 	}
 }
 
+// Batch P recheck 5: a unix listener admits only the daemon's uid, which no
+// child has, so outside the lab it is refused unless the daemon is root.
+func TestUnixUnreachable(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "sinetd.toml")
+	for _, tc := range []struct{ daemon, want string }{
+		{"run_as = \"65532:65532\"\n", "unix_unreachable"},
+		{"run_as = \"65532:65532\"\nlab_exec_as_daemon = true\n", ""},
+		{"run_as = \"0:0\"\n", ""},
+	} {
+		put(t, p, []byte("version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\n"+tc.daemon+"\n[[service]]\nname = \"u\"\nlisten = \"unix:"+filepath.Join(dir, "u.sock")+"\"\nbackend = \"proxy\"\nupstream = \"127.0.0.1:8\"\n"), 0o644)
+		if _, err := Load(p); tok(err) != tc.want {
+			t.Errorf("%q: %v, want %q", tc.daemon, err, tc.want)
+		}
+	}
+}
+
 func idList(n int) string {
 	s := ""
 	for i := 0; i < n; i++ {

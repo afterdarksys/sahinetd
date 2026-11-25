@@ -69,11 +69,13 @@ func childExec(args []string) string {
 	if len(args) < 5 || args[3] != "--" || args[4] == "" {
 		return "bad_argv"
 	}
-	uid, uerr := strconv.Atoi(args[0])
-	gid, gerr := strconv.Atoi(args[1])
-	if uerr != nil || gerr != nil || uid < 0 || gid < 0 || uid > math.MaxUint32-1 || gid > math.MaxUint32-1 {
+	// 32 bits, and not the all-ones "unchanged" value.
+	u, uerr := strconv.ParseUint(args[0], 10, 32)
+	g, gerr := strconv.ParseUint(args[1], 10, 32)
+	if uerr != nil || gerr != nil || u == math.MaxUint32 || g == math.MaxUint32 {
 		return "drop_failed"
 	}
+	uid, gid := int(u), int(g)
 	if uid == 0 || gid == 0 {
 		return "root_refused"
 	}

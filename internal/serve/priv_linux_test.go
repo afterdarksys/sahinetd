@@ -16,11 +16,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/afterdarksys/sinetd/internal/config"
 	"github.com/afterdarksys/sinetd/internal/lease"
@@ -134,6 +136,10 @@ func runPrivDaemon(cfg string) {
 	if _, err := syscall.Dup(2); err != nil {
 		os.Exit(4)
 	}
+	if err := installIDFilter([]uint32{daemonID, childID}, []uint32{daemonID, childID}); err != nil {
+		fmt.Fprintln(os.Stderr, "id filter", err)
+		os.Exit(6)
+	}
 	f, err := config.Load(cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "load", Code(err))
@@ -143,6 +149,69 @@ func runPrivDaemon(cfg string) {
 		fmt.Fprintln(os.Stderr, "run", Code(err))
 		os.Exit(5)
 	}
+}
+
+// installIDFilter stands in for sahinit's id filter (sash-init-caps
+// internal/sandbox/idfilter_linux.go), on every thread: setuid, setreuid,
+// setresuid and setfsuid may only name one of uids or -1, the gid calls one
+// of gids or -1, and setgroups may only clear the list; anything else is
+// EPERM, and another architecture is killed. It leaves out the namespace
+// rules, which sinetd never exercises. amd64 and arm64 only, as sahinit's;
+// elsewhere it installs nothing.
+func installIDFilter(uids, gids []uint32) error {
+	var audit uint32
+	switch runtime.GOARCH {
+	case "amd64":
+		audit = unix.AUDIT_ARCH_X86_64
+	case "arm64":
+		audit = unix.AUDIT_ARCH_AARCH64
+	default:
+		return nil
+	}
+	const (
+		ld   = unix.BPF_LD | unix.BPF_W | unix.BPF_ABS
+		jeq  = unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K
+		ret  = unix.BPF_RET | unix.BPF_K
+		perm = unix.SECCOMP_RET_ERRNO | uint32(unix.EPERM)
+	)
+	prog := []unix.SockFilter{
+		{Code: ld, K: 4},
+		{Code: jeq, K: audit, Jt: 1},
+		{Code: ret, K: unix.SECCOMP_RET_KILL_PROCESS},
+		{Code: ld, K: 0},
+	}
+	block := func(nr uint32, nargs int, ids []uint32) {
+		var body []unix.SockFilter
+		for i := 0; i < nargs; i++ {
+			body = append(body, unix.SockFilter{Code: ld, K: uint32(16 + 8*i)})
+			for j, id := range ids {
+				body = append(body, unix.SockFilter{Code: jeq, K: id, Jt: uint8(len(ids) - j)})
+			}
+			body = append(body, unix.SockFilter{Code: ret, K: perm})
+		}
+		body = append(body, unix.SockFilter{Code: ret, K: unix.SECCOMP_RET_ALLOW})
+		prog = append(prog, unix.SockFilter{Code: jeq, K: nr, Jf: uint8(len(body))})
+		prog = append(prog, body...)
+	}
+	u := append(append([]uint32{}, uids...), 0xffffffff)
+	g := append(append([]uint32{}, gids...), 0xffffffff)
+	block(unix.SYS_SETUID, 1, u)
+	block(unix.SYS_SETREUID, 2, u)
+	block(unix.SYS_SETRESUID, 3, u)
+	block(unix.SYS_SETFSUID, 1, u)
+	block(unix.SYS_SETGID, 1, g)
+	block(unix.SYS_SETREGID, 2, g)
+	block(unix.SYS_SETRESGID, 3, g)
+	block(unix.SYS_SETFSGID, 1, g)
+	block(unix.SYS_SETGROUPS, 1, []uint32{0})
+	prog = append(prog, unix.SockFilter{Code: ret, K: unix.SECCOMP_RET_ALLOW})
+	fprog := unix.SockFprog{Len: uint16(len(prog)), Filter: &prog[0]}
+	_, _, e := unix.RawSyscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, unix.SECCOMP_FILTER_FLAG_TSYNC, uintptr(unsafe.Pointer(&fprog)))
+	runtime.KeepAlive(prog)
+	if e != 0 {
+		return e
+	}
+	return nil
 }
 
 type privFixture struct {
@@ -363,6 +432,9 @@ func (fx *privFixture) connect(t *testing.T) []byte {
 	return b
 }
 
+// filtered reports whether the fixture installs the stand-in id filter.
+func filtered() bool { return runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64" }
+
 func procStatus(t *testing.T, pid int) map[string]string {
 	t.Helper()
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
@@ -403,6 +475,9 @@ func privilegeModel(t *testing.T, setpriv string, runMode os.FileMode) {
 	}
 	if ds["Uid"] != "65532 65532 65532 65532" || ds["NoNewPrivs"] != "1" {
 		t.Fatalf("daemon %v", ds)
+	}
+	if filtered() && ds["Seccomp"] != "2" {
+		t.Fatalf("the stand-in id filter is not on: Seccomp %s", ds["Seccomp"])
 	}
 	// Rows that would run as the daemon or as root, or outside setuid_to
 	// and setgid_to, are refused at apply and open nothing.
@@ -457,6 +532,8 @@ func privilegeModel(t *testing.T, setpriv string, runMode os.FileMode) {
 	if ds := procStatus(t, fx.pid); ds["CapEff"] != threeCaps {
 		t.Fatalf("daemon lost its caps: %s", ds["CapEff"])
 	}
+	// Spawning dropped children did not leave the daemon non-dumpable.
+	daemonIntact(t, setpriv, fx.pid)
 }
 
 // The low port is real: without net_bind_service the grant cannot bind it.

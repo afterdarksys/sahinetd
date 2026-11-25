@@ -400,10 +400,10 @@ Survived, accepted as equivalent:
 - Services sharing a uid share fate (signals, ptrace where Yama allows).
 - Children inherit the daemon's Landlock domain and read `/etc/sinetd` (not the keys) and `/usr`; no narrower domain.
 - CapBnd stays the daemon's three caps (needs `CAP_SETPCAP` to cut; harmless with the other sets empty and `no_new_privs`).
-- `unix:` exec services still admit only peers with the daemon's uid, which is now nobody but the daemon and root is not admitted: such services are effectively unreachable. Pre-existing; not changed.
+- `unix:` services admit only peers with the daemon's uid, which is now nobody but the daemon: refused at load since the recheck (P5, `unix_unreachable`).
 - `checkStateDir` resolves symlinks in the parent path and checks the resolved directories; a directory that only holds such a link (for example `/var` for `/var/run`) is not checked.
 - The helper needs `/proc` mounted for `/proc/self/exe` (verified to work inside sahinit's Landlock domain).
-- sahinit's missing `MAKE_SOCK` right (above) blocks fleet mode under the unit.
+- sahinit's missing `MAKE_SOCK` right (above) blocked fleet mode under the unit; fixed by sahinit `fix/landlock-make-sock` (`socket_paths`, see "Recheck of batch P").
 - The setpriv emulation does not install the id filter; the scratch sahinit run does, but is not a committed test.
 
 ### Departures from the brief
@@ -411,6 +411,92 @@ Survived, accepted as equivalent:
 - `setuid_to`/`setgid_to` in `[daemon]` are optional, not required.
 - The state directory check runs at start (`run`), not in `check`, which may run as root before the directory exists.
 - Tests no longer use `/tmp` itself as a state directory (now refused), and fleet table fixtures are proxy rows.
+
+## Recheck of batch P
+
+The independent review of `a4ae63b` held the drop itself: under setpriv and under the real sahinit with its id filter no path gave a child the daemon's caps or uid, root, the keys or the grant socket. It found one regression and six smaller points. Each is fixed or recorded below; every fix has a test, and each listed mutation fails one.
+
+### P1 (high, regression, reproduced): the daemon could not signal its children
+
+The daemon is 65532 without `CAP_KILL` and a child is another uid, so every kill was EPERM, logged as `backend`, and `Pdeathsig` was never delivered either. Effects the reviewer reproduced: an idle child never died, so an allowed peer could exhaust `instances`; a UDP wait child kept answering peers outside the allow list after its idle time (undoing M4); a removed, reloaded, lapsed or withdrawn wait service kept serving from its old child; after SIGTERM the children were reparented and kept serving.
+
+Fix (`serve/kill_linux.go`, `killGroup(pid, uid)`):
+- **The switch.** A child of another uid is killed from one locked OS thread whose effective uid alone is switched to the child's, by a raw `setresuid(-1, uid, -1)` that changes only this thread (Go's `syscall.Setresuid` would change every thread). The group is then killed and the euid switched back. On 386 and arm the call is `setresuid32`.
+- **Why this is safe.**
+  - The real and saved uid stay the daemon's, so the child can neither signal nor ptrace that thread.
+  - The capabilities stay: the kernel clears them only when the effective uid leaves 0. The test reads every daemon thread's status after a kill: Uid `65532` four times, CapEff `0x4c0`.
+  - The id filter allows it: -1, the listed uid (it was allowed for the spawn), and back to the daemon's own uid. This is verified under the real sahinit filter, below.
+  - If the way back fails, the goroutine exits still locked, which ends the thread, so no other goroutine ever runs on it. Kills are serialised.
+- **Who uses it.** A child that runs as the daemon (the lab), or a root daemon, keeps the plain kill. Close, the idle timer, cancellation, removal and the error paths all go through `killGroup`. A failure is now `kill_failed`.
+- **The dumpable flag (found while testing the reviewer's inference, and wider than it).** A euid change clears the process's dumpable flag. So does every spawn: Go forks with `CLONE_VM|CLONE_VFORK`, and the child's setgroups, setgid and setuid run on the daemon's shared memory until it execs.
+  - Measured: after the first connection, `PR_GET_DUMPABLE` was already 0, before any kill.
+  - With the flag cleared, `/proc/<daemon>` is root's, and `sinetd reload` as the daemon uid fails.
+  - `redumpable` puts back the flag the daemon started with, after each spawn and after each kill.
+  - It stays safe in the window: a same-uid process still cannot ptrace a child that holds the daemon's caps, because the kernel wants the tracer's permitted set to cover the target's.
+- **Also found:** `sinetd reload` as the daemon uid without the daemon's caps is always `pid_mismatch` now. The kernel refuses a reader of `/proc/<pid>/exe` whose permitted set does not cover the daemon's three caps. The README says to reload as root or restart. The test reads `/proc/<pid>/exe` as 65532 holding the same caps.
+- **A crash.** A daemon killed outright cannot end its children, and `Pdeathsig` is not delivered across uids. The README says the supervisor's cgroup kill bounds this.
+
+Tests (caps fixture, now with the stand-in id filter):
+- `TestPrivilegeIdleChildDies`: ended within idle + 1 s, no service-uid process left, no `kill_failed`, the daemon intact (every thread 65532 with the three caps, `/proc/<pid>/exe` readable as 65532 with the caps).
+- `TestPrivilegeRemovedWaitServiceEnds`: a table without the TCP wait service ends its child and closes the held connection.
+- `TestPrivilegeUDPWaitRegates`: after idle a datagram from 127.0.0.2, outside `127.0.0.1/32`, gets no answer from a child that would echo anyone.
+- `TestPrivilegeSIGTERMLeavesNoChild`: no service-uid process after SIGTERM.
+- `TestPrivilegeModel` now also checks the daemon is still dumpable after spawning.
+
+Mutations (each in a fresh container, since a surviving child of one would pollute the next):
+
+| Mutation | Result |
+| --- | --- |
+| plain kill for every child | killed (idle, removed wait, UDP re-gate) |
+| no euid restore | killed (a thread left with Uid `65532 70001 65532 70001`) |
+| no `redumpable` after a kill | killed (`/proc/<pid>/exe` unreadable) |
+| no `redumpable` after a spawn | killed (`TestPrivilegeModel`) |
+| no kill loop in `Close` | **survived, equivalent**: Close cancels every slot's context first, and the cancel kills the child through the same `killGroup`; the loop is a second path |
+
+### P2 (low, regression): 32-bit Linux did not build
+
+`uid > math.MaxUint32-1` overflowed `int`. The helper now reads ids with `strconv.ParseUint(s, 10, 32)` and refuses the all-ones value. `GOOS=linux go vet ./...` passes for amd64, arm64, arm and 386.
+
+### P3 (low, pre-existing): `stderr = "log"` gave a child the daemon's log fd
+
+Fixed (`serve/childlog.go`):
+- The child gets a pipe the daemon reads. Each line becomes one `msg=stderr` record with the service and the child's pid. The text is a single quoted value, so a newline or `key=value` in it cannot start a record.
+- A line is cut at 512 bytes (`cut=true`). At most 20 lines a second are logged per child, and the rest are reported once with a count.
+- `TestChildStderrLog` (portable) sends a forged record, a 4 KiB line, a 200-line flood and a last line with no newline.
+- Mutations killed: writing to the daemon's stderr directly, no line cap, no rate.
+
+### P4 (low): the state path was checked resolved but used unresolved
+
+`checkStateDir` now returns the resolved directory, and every state path uses it: the grant socket, the nonce file, the pid file and the metrics socket. A link changed after the check (the nonce file is rewritten on every grant) redirects nothing. The leaf must not be a link.
+
+`TestStateDirResolvedOnce` repoints a link after start, applies a grant and finds the nonce in the original directory. Mutation killed: returning the unresolved path.
+
+Who creates `/run/sinetd`: the host at boot (tmpfiles). Under sahinit it must exist before the start, since the helper opens every `read_write_paths` and `socket_paths` entry. sinetd creates a missing one 0700 only where it can, outside the sandbox.
+
+### P5: `unix` listeners refused outside the lab
+
+A unix listener admits only the daemon's uid, which no child has. At load it is `unix_unreachable` unless the file is a lab or the daemon runs as root (peer root). This covers proxy as well as exec, since `handleConn` applies the uid rule to both. An explicit `peer_uids` list (never root or the daemon) is the later design.
+
+`TestUnixUnreachable`. Mutation killed.
+
+### P6: recorded in the README
+
+- Every connection of a service shares its uid. Without Yama `ptrace_scope` >= 1 a child can `PTRACE_ATTACH` or `pidfd_getfd` a sibling and read or inject another client's session, plaintext after TLS included (reproduced by the reviewer). Hosts must set `kernel.yama.ptrace_scope` >= 1. Per-connection uid pools are a possible later design.
+- A child can bind a loopback TCP upstream port while the real upstream is down (pre-existing); prefer Unix upstreams.
+
+### P7: the id filter in the tests
+
+- **The fixture.** It now installs a stand-in for sahinit's id filter on every thread (seccomp with TSYNC), on amd64 and arm64, after `no_new_privs`: setuid-family calls only to 65532, 70001 or -1, the gid calls likewise, and setgroups only to clear. `TestPrivilegeModel` checks `Seccomp: 2` on the daemon.
+- **Declined: a committed test against the real launcher.** sahinit's `sandbox.Launch` is internal to its module, so such a test would have to build and run tests inside a sahinit checkout found by path. That was run by hand instead.
+
+Run against a scratch clone of sahinit `fix/landlock-make-sock` at `28a1a51` (the worktree untouched), with the unit gaining `"socket_paths": ["/run/sinetd"]`:
+- `sahinit plan --dir` exits 0.
+- `sandbox.Launch` starts the real sinetd in **fleet** mode. The claim is `no_new_privs,landlock_v5,caps,id_filter`.
+- `grant.sock` and `metrics.sock` are bound 0600.
+- A signed grant with two exec rows gets an `ok` receipt with 2 listeners.
+- The probe child shows uid 70001, every set 0 but the bounding set, NoNewPrivs 1, Seccomp 2 and fds 0 to 2.
+- An idle `/usr/bin/sleep 30` child (stderr `log`) is ended after 1.007 s (exit 137) by the euid switch under the real filter. No uid 70001 process is left, and the daemon still holds `0x4c0` with Seccomp 2.
+- The old `feat/unit-caps` loader refuses the new unit (`unknown_field`), so the unit needs the `socket_paths` branch.
 
 ## Integration points (raised before the review)
 

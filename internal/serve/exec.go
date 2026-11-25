@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -203,8 +204,12 @@ func (s *Server) runChild(ctx context.Context, svc config.Service, stdin *os.Fil
 	}
 	cmd.Stdin = stdin
 	cmd.Stdout = stdin
+	var clog *childLog
 	if svc.Stderr == "log" {
-		cmd.Stderr = os.Stderr
+		// A pipe the daemon reads (childlog.go), never the daemon's own fd.
+		clog = &childLog{s: s, name: svc.Name}
+		defer clog.flush()
+		cmd.Stderr = clog
 	} else {
 		cmd.Stderr = stdin
 	}
@@ -213,7 +218,7 @@ func (s *Server) runChild(ctx context.Context, svc config.Service, stdin *os.Fil
 		if cmd.Process == nil {
 			return nil
 		}
-		return killGroup(cmd.Process.Pid)
+		return killGroup(cmd.Process.Pid, svc.UID)
 	}
 	if stdin != nil {
 		unix.CloseOnExec(int(stdin.Fd()))
@@ -242,9 +247,16 @@ func (s *Server) runChild(ctx context.Context, svc config.Service, stdin *os.Fil
 		return errors.New("exec_not_found")
 	}
 	pid := cmd.Process.Pid
+	// The child's uid change ran on this process's memory (vfork).
+	if e := redumpable(); e != nil {
+		s.logCode(svc.Name, e)
+	}
+	if clog != nil {
+		clog.pid.Store(int64(pid))
+	}
 	if stdin != nil {
 		if e := stdin.Close(); e != nil && !ignorableClose(e) {
-			if kErr := killGroup(pid); kErr != nil {
+			if kErr := killGroup(pid, svc.UID); kErr != nil {
 				s.logCode(svc.Name, kErr)
 			}
 			wErr := cmd.Wait()
@@ -254,10 +266,10 @@ func (s *Server) runChild(ctx context.Context, svc config.Service, stdin *os.Fil
 			return e
 		}
 	}
-	s.addKid(pid)
+	s.addKid(pid, svc.UID)
 	if status != nil {
 		if code := childStatus(status); code != "" {
-			if e := killGroup(pid); e != nil {
+			if e := killGroup(pid, svc.UID); e != nil {
 				s.logCode(svc.Name, e)
 			}
 			wErr := cmd.Wait()
@@ -269,7 +281,7 @@ func (s *Server) runChild(ctx context.Context, svc config.Service, stdin *os.Fil
 		}
 	}
 	if ctx.Err() != nil {
-		if e := killGroup(pid); e != nil {
+		if e := killGroup(pid, svc.UID); e != nil {
 			wErr := cmd.Wait()
 			s.removeKid(pid)
 			s.exitLog(svc.Name, exitStatus(wErr), 0)
@@ -279,7 +291,7 @@ func (s *Server) runChild(ctx context.Context, svc config.Service, stdin *os.Fil
 	var stopIdle func() bool
 	if svc.Idle > 0 {
 		timer := time.AfterFunc(svc.Idle, func() {
-			if e := killGroup(pid); e != nil {
+			if e := killGroup(pid, svc.UID); e != nil {
 				s.logCode(svc.Name, e)
 			}
 		})
@@ -472,10 +484,23 @@ func slotLocal(sl *slot) string {
 	return "-"
 }
 
-func killGroup(pid int) error {
+// killGroup sends SIGKILL to the process group of an exec child that runs
+// as uid (-1: the daemon's own uid, the lab). A child running as another
+// uid is signalled through killAs (kill_linux.go), since the daemon holds
+// no CAP_KILL. A failure is kill_failed.
+func killGroup(pid, uid int) error {
 	if pid <= 0 {
 		return nil
 	}
+	if uid < 0 || uid == os.Geteuid() || os.Geteuid() == 0 {
+		return signalGroup(pid)
+	}
+	return killAs(pid, uid)
+}
+
+// signalGroup sends SIGKILL to the group, or to pid alone if the group is
+// gone. A process already gone (ESRCH) is success.
+func signalGroup(pid int) error {
 	err := syscall.Kill(-pid, syscall.SIGKILL)
 	if err == nil || errors.Is(err, syscall.ESRCH) {
 		return nil
@@ -484,7 +509,7 @@ func killGroup(pid int) error {
 	if err2 == nil || errors.Is(err2, syscall.ESRCH) {
 		return nil
 	}
-	return err
+	return fmt.Errorf("kill_failed: %w", err)
 }
 
 func exitStatus(err error) int {

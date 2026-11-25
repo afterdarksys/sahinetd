@@ -32,19 +32,19 @@ func mkdirMode(t *testing.T, path string, mode os.FileMode) string {
 func TestCheckStateDir(t *testing.T) {
 	base := t.TempDir()
 	missing := filepath.Join(base, "missing")
-	if err := checkStateDir(missing); err != nil {
+	if _, err := checkStateDir(missing); err != nil {
 		t.Fatal(err)
 	}
 	if fi, err := os.Lstat(missing); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
 		t.Fatalf("created %v %v", fi, err)
 	}
 	for _, ok := range []os.FileMode{0o700, 0o711, 0o750, 0o755} {
-		if err := checkStateDir(mkdirMode(t, filepath.Join(base, fmt.Sprintf("ok%o", ok)), ok)); err != nil {
+		if _, err := checkStateDir(mkdirMode(t, filepath.Join(base, fmt.Sprintf("ok%o", ok)), ok)); err != nil {
 			t.Errorf("mode %o: %v", ok, err)
 		}
 	}
 	for _, bad := range []os.FileMode{0o720, 0o702, 0o770, 0o777, 0o1777} {
-		if err := checkStateDir(mkdirMode(t, filepath.Join(base, fmt.Sprintf("bad%o", bad)), bad)); code(err) != "state_dir" {
+		if _, err := checkStateDir(mkdirMode(t, filepath.Join(base, fmt.Sprintf("bad%o", bad)), bad)); code(err) != "state_dir" {
 			t.Errorf("mode %o: %v", bad, err)
 		}
 	}
@@ -52,28 +52,28 @@ func TestCheckStateDir(t *testing.T) {
 	if err := os.Symlink(missing, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkStateDir(link); code(err) != "state_dir" {
+	if _, err := checkStateDir(link); code(err) != "state_dir" {
 		t.Errorf("symlink: %v", err)
 	}
 	file := filepath.Join(base, "file")
 	writeMode(t, file, nil, 0o600)
-	if err := checkStateDir(file); code(err) != "state_dir" {
+	if _, err := checkStateDir(file); code(err) != "state_dir" {
 		t.Errorf("file: %v", err)
 	}
-	if err := checkStateDir("relative/dir"); code(err) != "state_dir" {
+	if _, err := checkStateDir("relative/dir"); code(err) != "state_dir" {
 		t.Errorf("relative: %v", err)
 	}
 	// A writable parent lets another user rename the directory away,
 	// unless it is sticky.
 	open := mkdirMode(t, filepath.Join(base, "open"), 0o777)
-	if err := checkStateDir(filepath.Join(open, "run")); code(err) != "state_dir" {
+	if _, err := checkStateDir(filepath.Join(open, "run")); code(err) != "state_dir" {
 		t.Errorf("under a writable parent: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(open, "run")); !os.IsNotExist(err) {
 		t.Errorf("created under a writable parent: %v", err)
 	}
 	sticky := mkdirMode(t, filepath.Join(base, "sticky"), 0o1777)
-	if err := checkStateDir(filepath.Join(sticky, "run")); err != nil {
+	if _, err := checkStateDir(filepath.Join(sticky, "run")); err != nil {
 		t.Errorf("under a sticky parent: %v", err)
 	}
 	if os.Geteuid() == 0 {
@@ -81,16 +81,53 @@ func TestCheckStateDir(t *testing.T) {
 		if err := os.Chown(other, 12345, 12345); err != nil {
 			t.Fatal(err)
 		}
-		if err := checkStateDir(other); code(err) != "state_dir" {
+		if _, err := checkStateDir(other); code(err) != "state_dir" {
 			t.Errorf("owned by another uid: %v", err)
 		}
 		parent := mkdirMode(t, filepath.Join(base, "otherparent"), 0o755)
 		if err := os.Chown(parent, 12345, 12345); err != nil {
 			t.Fatal(err)
 		}
-		if err := checkStateDir(filepath.Join(parent, "run")); code(err) != "state_dir" {
+		if _, err := checkStateDir(filepath.Join(parent, "run")); code(err) != "state_dir" {
 			t.Errorf("parent owned by another uid: %v", err)
 		}
+	}
+}
+
+// Batch P recheck 4: a symlink in the state path is resolved once at start
+// and the resolved path is used: repointing the link afterwards does not
+// move where the nonce file is written.
+func TestStateDirResolvedOnce(t *testing.T) {
+	base := t.TempDir()
+	real := mkdirMode(t, filepath.Join(base, "real"), 0o755)
+	other := mkdirMode(t, filepath.Join(base, "other"), 0o755)
+	run := mkdirMode(t, filepath.Join(real, "run"), 0o700)
+	mkdirMode(t, filepath.Join(other, "run"), 0o700)
+	warmNonces(t, run)
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	got, err := checkStateDir(filepath.Join(link, "run"))
+	if want, _ := filepath.EvalSymlinks(run); err != nil || got != want {
+		t.Fatalf("resolved %q %v, want %q", got, err, want)
+	}
+	nf := nonceFixture(t, filepath.Join(link, "run", "nonces"))
+	s := nf.start(t)
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyGrant(os.Getuid(), nf.frame(t, strings.Repeat("6", 32))); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(run, "nonces")); err != nil || !strings.Contains(string(b), strings.Repeat("6", 32)) {
+		t.Fatalf("nonce not in the resolved directory: %q %v", b, err)
+	}
+	if _, err := os.Lstat(filepath.Join(other, "run", "nonces")); !os.IsNotExist(err) {
+		t.Fatalf("the repointed link was followed: %v", err)
 	}
 }
 

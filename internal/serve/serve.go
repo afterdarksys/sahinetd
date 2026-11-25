@@ -61,7 +61,9 @@ type Server struct {
 
 	slots  map[string]*slot
 	byName map[string]*slot
-	kids   map[int]struct{}
+	// kids maps each running exec child to the uid it runs as (-1: the
+	// daemon's), which killGroup needs.
+	kids map[int]int
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -188,7 +190,7 @@ func (s *Server) upstreamRoot() string {
 	return root
 }
 
-func (s *Server) addKid(pid int) {
+func (s *Server) addKid(pid, uid int) {
 	if pid <= 0 {
 		return
 	}
@@ -196,13 +198,13 @@ func (s *Server) addKid(pid int) {
 	stopped := s.stopped
 	if !stopped {
 		if s.kids == nil {
-			s.kids = map[int]struct{}{}
+			s.kids = map[int]int{}
 		}
-		s.kids[pid] = struct{}{}
+		s.kids[pid] = uid
 	}
 	s.mu.Unlock()
 	if stopped {
-		if err := killGroup(pid); err != nil {
+		if err := killGroup(pid, uid); err != nil {
 			s.logCode("", err)
 		}
 	}
@@ -262,7 +264,7 @@ func (s *Server) Start(ctx context.Context) error {
 		s.byName = map[string]*slot{}
 	}
 	if s.kids == nil {
-		s.kids = map[int]struct{}{}
+		s.kids = map[int]int{}
 	}
 	parent := ctx
 	if parent == nil {
@@ -304,11 +306,12 @@ func (s *Server) Start(ctx context.Context) error {
 		s.Close()
 		return errors.New("bad_path: nonce_file")
 	}
-	if err := checkStateDir(filepath.Dir(file.NonceFile)); err != nil {
+	nonceFile, err := stateFile(file.NonceFile)
+	if err != nil {
 		s.Close()
 		return err
 	}
-	s.loadNonces(file.NonceFile)
+	s.loadNonces(nonceFile)
 	s.mu.Lock()
 	s.pinned = key
 	s.mu.Unlock()
@@ -343,9 +346,11 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 	if pidPath != "" {
-		if err := checkStateDir(filepath.Dir(pidPath)); err != nil {
+		resolved, err := stateFile(pidPath)
+		if err != nil {
 			return err
 		}
+		pidPath = resolved
 		if err := WritePID(pidPath, os.Getpid()); err != nil {
 			return err
 		}
@@ -470,7 +475,7 @@ func (s *Server) Close() {
 		kids := s.kids
 		s.slots = map[string]*slot{}
 		s.byName = map[string]*slot{}
-		s.kids = map[int]struct{}{}
+		s.kids = map[int]int{}
 		s.grant = nil
 		s.httpSrv = nil
 		s.mu.Unlock()
@@ -499,8 +504,8 @@ func (s *Server) Close() {
 				s.logCode(name, err)
 			}
 		}
-		for pid := range kids {
-			if err := killGroup(pid); err != nil {
+		for pid, uid := range kids {
+			if err := killGroup(pid, uid); err != nil {
 				s.logCode("", err)
 			}
 		}
@@ -1263,11 +1268,12 @@ func (s *Server) openMetrics(f *config.File) error {
 	}
 	var ln net.Listener
 	var err error
+	var metricsSock string
 	if f.MetricsNet == "unix" {
-		if err := checkStateDir(filepath.Dir(f.MetricsAddr)); err != nil {
+		if metricsSock, err = stateFile(f.MetricsAddr); err != nil {
 			return err
 		}
-		ln, err = listenUnix(s.ctx, f.MetricsAddr, "metrics_addr")
+		ln, err = listenUnix(s.ctx, metricsSock, "metrics_addr")
 	} else {
 		ln, err = listenTCP(s.ctx, f.MetricsAddr)
 	}
@@ -1285,7 +1291,7 @@ func (s *Server) openMetrics(f *config.File) error {
 	}
 	s.httpSrv = srv
 	if f.MetricsNet == "unix" {
-		s.metricsPath = f.MetricsAddr
+		s.metricsPath = metricsSock
 	}
 	s.mu.Unlock()
 	go func() {

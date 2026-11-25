@@ -52,7 +52,7 @@ func knownCode(s string) bool {
 		"pid_owner", "pidfd_unsupported", "bad_run_as", "run_as_mismatch",
 		"lease_state", "lease_state_cold", "lease_state_bad", "lease_state_full",
 		"drop_required", "drop_denied", "id_unlisted", "bad_ids", "lab_fleet", "state_dir",
-		"child_caps", "child_fds", "exec_failed":
+		"child_caps", "child_fds", "exec_failed", "kill_failed", "unix_unreachable":
 		return true
 	default:
 		return false

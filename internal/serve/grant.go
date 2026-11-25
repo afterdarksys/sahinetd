@@ -23,7 +23,8 @@ func (s *Server) openGrant(path string) error {
 	if path == "" {
 		return errors.New("grant_path")
 	}
-	if err := checkStateDir(dirOf(path)); err != nil {
+	path, err := stateFile(path)
+	if err != nil {
 		return err
 	}
 	ln, err := listenUnix(s.ctx, path, "grant_path")
