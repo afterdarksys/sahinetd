@@ -539,6 +539,27 @@ Tests (Linux, root, caps fixture; the fixture now lists 70001 and 70002 in the s
 
 Not done: the capability drop stays on the exec thread only (`capset` is per thread, and with cgo there is no all-threads form); the other threads keep the daemon's caps for the few microseconds until the exec ends them, under the service's uid, non-dumpable.
 
+### Q2 (low): the dumpable flag could be set while a kill thread was switched
+
+`killMu` serialised kills but not spawns, so a spawn's `redumpable` could set the flag while a kill thread ran at a service's euid. The switched task's `/proc` files then belonged to that uid, which could write its `oom_score_adj` and list its fds (reproduced by the reviewer with a stand-in, `tools/window`).
+
+Fix (`serve/kill_linux.go`):
+- After Q1 no spawn touches the flag, so the kill path is the only place that sets it: `redumpable` runs only in `killAs`, after the euid is back, under `killMu`, which every switch holds.
+- **Decision: a failed switch back ends the daemon.** The old comment said a locked goroutine that exits "ends the thread"; on the main thread the Go runtime wedges instead, and either way the daemon would run on with a thread at a service's euid, and could never again set the flag safely. Now the thread writes `level=ERROR msg=fatal code=kill_failed reason=euid_not_restored` to stderr and calls `os.Exit(1)`, which takes every thread; sahinit's `restart: on-failure` restarts the unit. The kill itself was already sent.
+
+Tests:
+- `TestDumpableOnlyAfterRestore` (portable, structural, reads every non-test file whatever its build tags): `PR_SET_DUMPABLE` appears only in `redumpable`, `redumpable` is called exactly once, in `killAs`, after `killMu.Lock` and after the restore.
+- `TestPrivilegeNeverDumpableWhileSwitched` (behavioural): every connection to a service whose program the service uid cannot execute spawns a helper (`exec_not_found`) that is killed through the switch, 850 to 2000 kills in 4 s from 8 clients (fewer under `-race`); four samplers read every daemon thread's euid and the owner of its `fd` directory, and a switched thread must never show a service-owned one. It requires at least 100 kills and one switched sample (14 to 57 seen).
+- `TestPrivilegeEUIDNotRestoredExits`: the stand-in filter leaves the daemon's own uid out of the uid calls, so the way back fails; the daemon exits 1 within the idle time plus a second, with that log line, and the child it killed is gone.
+
+| Mutation | Result |
+| --- | --- |
+| the old unlocked `redumpable` after each spawn | killed (`TestDumpableOnlyAfterRestore`; `TestPrivilegeNeverDumpableWhileSwitched` caught it in 3 of 4 runs: "Uid 65532 70001 65532 70001: fd owned by 70001") |
+| an extra `redumpable` before the switch back | killed (`TestDumpableOnlyAfterRestore`; the sampler alone missed this window of about a microsecond) |
+| `PR_SET_DUMPABLE` set anywhere else | killed (`TestDumpableOnlyAfterRestore`) |
+| no `redumpable` after a kill | killed (`TestPrivilegeIdleChildDies`: `/proc/<pid>/exe` unreadable) |
+| keep the thread locked and return `kill_failed` (the old behaviour) | killed (`TestPrivilegeEUIDNotRestoredExits`: the daemon runs on) |
+
 ### Q3 (test): "service-uid processes left" counted zombies
 
 `serviceProcs` counted every `/proc` entry of the uid, zombies included. A child the daemon killed and a dying daemon never reaped is reparented to PID 1; in a container whose PID 1 does not reap (`docker exec` into `sleep infinity`, no `--init`) it stays a zombie and failed every later test's check. It now skips state `Z`, so the suite no longer depends on a reaping init.

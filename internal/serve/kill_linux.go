@@ -3,8 +3,8 @@
 package serve
 
 import (
-	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"sync"
 	"syscall"
@@ -24,27 +24,35 @@ import (
 // the effective uid leaves 0. The supervisor's id filter allows the
 // switch: -1 and the service's uid (which it allowed for the spawn), and
 // the way back to the daemon's own uid. The euid change makes the process
-// non-dumpable, so the dumpable flag is put back after, or /proc/<pid>
-// would be root's and `sinetd reload` as the daemon uid would fail. If the
-// way back fails the thread stays locked and the goroutine exits, which
-// ends the thread rather than letting another goroutine run on it. Kills
-// are serialised: they are rare, and one switched thread at a time keeps
-// the dumpable flag simple. Not covered: a child that leaves its process
-// group (setsid) is not signalled by the group kill; it is still in the
-// supervisor's cgroup.
+// non-dumpable, so the dumpable flag is put back after, or the daemon's
+// /proc files would be root's and `sinetd reload` as the daemon uid would
+// fail. The flag must never be set while a thread is switched: the
+// switched task's /proc files would then belong to the service's uid,
+// which could write its oom_score_adj or list its fds (batch P recheck 2,
+// finding 2). So this file is the only place that sets it, after the euid
+// is back, under killMu, which serialises every switch. If the way back
+// fails, the daemon exits (code kill_failed, reason euid_not_restored) and
+// the supervisor restarts it: it must never run on with a thread at a
+// service's euid, and Go cannot retire that thread safely (a locked
+// goroutine that exits ends its thread, except on the main thread, where
+// the runtime wedges instead). Not covered: a child that leaves its
+// process group (setsid) is not signalled by the group kill; it is still
+// in the supervisor's cgroup.
 
+// killMu serialises the euid switches and the dumpable flag.
 var killMu sync.Mutex
 
 // startDumpable is the dumpable flag the daemon started with (1 unless
 // started from a set-id program). The kill thread's euid round trip
-// clears it. A spawn no longer does: Go forks with CLONE_VM|CLONE_VFORK,
-// but the forked child changes no id before it execs the helper, which
-// changes its ids in its own memory (child_linux.go). With the flag
-// cleared, /proc/<daemon> is root's and `sinetd reload` as the daemon's
-// uid gets pid_mismatch. redumpable puts it back.
+// clears it. A spawn does not: Go forks with CLONE_VM|CLONE_VFORK, but the
+// forked child changes no id before it execs the helper, which changes its
+// ids in its own memory (child_linux.go). With the flag cleared the
+// daemon's /proc files are root's and `sinetd reload` as the daemon's uid
+// gets pid_mismatch. redumpable puts it back.
 var startDumpable, startDumpableErr = unix.PrctlRetInt(unix.PR_GET_DUMPABLE, 0, 0, 0, 0)
 
-// redumpable restores startDumpable if a uid change cleared it.
+// redumpable restores startDumpable if a uid change cleared it. The caller
+// holds killMu and no thread is switched.
 func redumpable() error {
 	if startDumpableErr != nil {
 		return startDumpableErr
@@ -71,9 +79,7 @@ func killAs(pid, uid int) error {
 		}
 		kerr := signalGroup(pid)
 		if _, _, e := syscall.RawSyscall(sysSetresuid, keepID, uintptr(euid), keepID); e != 0 || syscall.Geteuid() != euid {
-			// Stay locked: the thread ends with this goroutine.
-			errc <- errors.New("kill_failed: euid not restored")
-			return
+			euidStuck()
 		}
 		if err := redumpable(); err != nil {
 			runtime.UnlockOSThread()
@@ -84,4 +90,13 @@ func killAs(pid, uid int) error {
 		errc <- kerr
 	}()
 	return <-errc
+}
+
+// euidStuck ends the daemon from the switched thread, which never runs
+// another goroutine: exit_group takes every thread with it.
+func euidStuck() {
+	// Best effort: if the line cannot be written, exit status 1 still
+	// tells the supervisor.
+	os.Stderr.WriteString("level=ERROR msg=fatal code=kill_failed reason=euid_not_restored\n")
+	os.Exit(1)
 }

@@ -3,6 +3,7 @@
 package serve
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -244,4 +246,132 @@ func TestPrivilegeSIGTERMLeavesNoChild(t *testing.T) {
 		t.Fatal("daemon did not exit")
 	}
 	waitNoService(t, 2*time.Second)
+}
+
+// Batch P recheck 2, finding 2: the dumpable flag is never set while a
+// kill thread is switched to a service's euid; a switched task's /proc
+// files would otherwise belong to that uid. Every connection to "fail"
+// spawns a helper that cannot exec its program and is then killed through
+// the switch, so switches and spawns overlap; meanwhile the test reads
+// every daemon thread's euid and the owner of its fd directory.
+func TestPrivilegeNeverDumpableWhileSwitched(t *testing.T) {
+	setpriv := needPriv(t)
+	fx := newPrivFixture(t, 0o700)
+	fx.start(t, setpriv, "net_bind_service,setuid,setgid")
+	t.Cleanup(func() { killUIDs(childID) })
+	noexec := filepath.Join(fx.base, "noexec")
+	writeMode(t, noexec, []byte("#!/bin/sh\n"), 0o700)
+	row := fx.execRow("fail", fx.port, "echo")
+	row.Command, row.Instances = []string{noexec}, 16
+	if res := fx.grant(t, row); !res.OK {
+		t.Fatalf("%+v\n%s", res, fx.log())
+	}
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(fx.port))
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+					c.SetDeadline(time.Now().Add(2 * time.Second))
+					io.ReadAll(c)
+					c.Close()
+				}
+			}
+		}()
+	}
+	// Four samplers, each over every thread, for 4 s: a switch lasts a few
+	// microseconds.
+	taskDir := fmt.Sprintf("/proc/%d/task", fx.pid)
+	var mu sync.Mutex
+	switched, bad := 0, 0
+	var samplers sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		samplers.Add(1)
+		go func() {
+			defer samplers.Done()
+			for end := time.Now().Add(4 * time.Second); time.Now().Before(end); {
+				tasks, err := os.ReadDir(taskDir)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				for _, task := range tasks {
+					dir := filepath.Join(taskDir, task.Name())
+					uid := strings.Fields(procField(filepath.Join(dir, "status"), "Uid"))
+					if len(uid) != 4 || uid[1] == strconv.Itoa(daemonID) {
+						continue
+					}
+					var st syscall.Stat_t
+					err := syscall.Stat(filepath.Join(dir, "fd"), &st)
+					mu.Lock()
+					switched++
+					if err == nil && st.Uid != 0 && st.Uid != daemonID {
+						bad++
+						t.Errorf("thread %s with Uid %v: fd owned by %d", task.Name(), uid, st.Uid)
+					}
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	samplers.Wait()
+	close(stop)
+	wg.Wait()
+	kills := strings.Count(fx.log(), "code=exec_not_found")
+	t.Logf("kills %d, switched threads seen %d, with service-owned /proc files %d", kills, switched, bad)
+	if kills < 100 || switched == 0 {
+		t.Fatalf("the test did not exercise the window: %d kills, %d switched samples\n%s", kills, switched, fx.log())
+	}
+	if strings.Contains(fx.log(), "kill_failed") {
+		t.Fatalf("kill_failed")
+	}
+	daemonIntact(t, setpriv, fx.pid)
+}
+
+// If the euid switch cannot be undone, the daemon exits (status 1) rather
+// than run on with a thread at the service's euid. The stand-in filter here
+// leaves the daemon's own uid out of the uid calls ("norestore").
+func TestPrivilegeEUIDNotRestoredExits(t *testing.T) {
+	setpriv := needPriv(t)
+	if !filtered() {
+		t.Skip("the stand-in id filter is amd64 and arm64 only")
+	}
+	fx := newPrivFixture(t, 0o700)
+	fx.mode = "norestore"
+	fx.start(t, setpriv, "net_bind_service,setuid,setgid")
+	t.Cleanup(func() { killUIDs(childID) })
+	row := fx.execRow("idle", fx.port, "block")
+	row.Idle = time.Second
+	if res := fx.grant(t, row); !res.OK {
+		t.Fatalf("%+v\n%s", res, fx.log())
+	}
+	c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(fx.port)), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	done := make(chan error, 1)
+	go func() { done <- fx.cmd.Wait() }()
+	select {
+	case err := <-done:
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+			t.Fatalf("daemon exit: %v\n%s", err, fx.log())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the daemon ran on after a failed euid restore\n%s", fx.log())
+	}
+	if !strings.Contains(fx.log(), "code=kill_failed reason=euid_not_restored") {
+		t.Fatalf("log:\n%s", fx.log())
+	}
+	// The kill itself went out before the failed restore.
+	waitNoService(t, time.Second)
 }
