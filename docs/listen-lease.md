@@ -1,6 +1,6 @@
 # Listen lease
 
-sinetd accepts one grant at a time on its Unix socket. The socket path defaults to `/run/sinetd/grant.sock`, mode 0600. The peer uid must be the daemon uid or root. A peer that cannot be identified is refused. The daemon returns a framed apply receipt (below).
+sinetd accepts one grant at a time on its Unix socket. The socket path defaults to `/run/sinetd/grant.sock`, mode 0600. The peer uid must be the daemon uid or root. The daemon does not defend against a process with its own uid, so its uid must be a dedicated one, and the delivering agent runs as root. A peer that cannot be identified is refused. The daemon returns a framed apply receipt (below).
 
 The frame is a 4-byte big-endian length, then a JSON object. The length must be from 1 through 65536. The JSON is:
 
@@ -18,8 +18,8 @@ Fields:
 
 - `host_id` must match the daemon's enrolled host. The compare is constant time. A different length does not match.
 - `expires_unix` may be up to 30 seconds in the past and at most 300 seconds ahead of the daemon clock.
-- `nonce_hex` is 32 lowercase hex characters. The daemon remembers a nonce for about 10 minutes in memory, and until its lease's expiry in `nonce_file`, only after the lease verifies, and writes it there before the lease takes effect. A replay is refused, after a restart too. A daemon that starts without a readable, well-formed `nonce_file` refuses any lease expiring within 300 seconds of its start (`lease_state_cold`) and accepts a later-expiring one; a nonce it cannot write refuses the lease (`lease_state`).
-- `payload_sha256` is the hex SHA-256 of the ASCII bytes `listen\n` followed by the canonical table.
+- `nonce_hex` is 32 lowercase hex characters. The daemon remembers a nonce for about 10 minutes in memory, and until its lease's expiry in the state file (`nonce_file`, below), only after the lease verifies and passes the order checks, and writes it there before the lease takes effect. A replay is refused, after a restart too.
+- `payload_sha256` is the hex SHA-256 of the ASCII bytes `listen\n` followed by the canonical table (v1 or v2, below), so it signs the seq.
 - `signature` is the base64 of an Ed25519 signature over the canonical lease text:
 
 ```text
@@ -35,7 +35,50 @@ The control public key is the base64 of the raw 32-byte Ed25519 key, read from t
 
 ## Table
 
-The payload is a canonical table. The header is `sinetd-listen-v1` and `n=<count>`. Rows are strictly sorted by name. The same table hash extends `expires_unix` and does not rebind. A different hash replaces the listeners. When the clock is strictly after `expires_unix`, fleet listeners close and the process stays up. The next valid lease opens them again.
+The payload is a canonical table, v1 or v2. A v1 table's header is `sinetd-listen-v1` and `n=<count>`. Rows are strictly sorted by name. A v2 table carries a signed sequence on line 2 and is otherwise exactly v1:
+
+```text
+sinetd-listen-v2
+seq=<decimal 1..9007199254740991, no leading zeros or sign>
+n=<count>
+<the rows exactly as v1>
+```
+
+For example `sinetd-listen-v2\nseq=1800000000000000\nn=0\n` is the empty table with seq 1800000000000000. The daemon reads it as the v1 table `sinetd-listen-v1\nn=0\n` with that seq. The same rows (the v1-equivalent table's hash, whatever the seq or header) extend `expires_unix`, keep the generation and do not rebind; a later seq with a shorter expiry is accepted (the control plane's choice). Different rows replace the listeners.
+
+## Order (batch B)
+
+The control plane issues `seq` as the issue time in microseconds, made strictly increasing per host. After the signature verifies and before the nonce is spent, the daemon checks, in order:
+
+1. A malformed `seq` line is `bad_seq`; a header that is neither v1 nor v2 is `bad_table`.
+2. `bad_seq` unless (expires_unix - 300 - 30) * 10^6 <= seq <= expires_unix * 10^6. This ties a seq to its own lease, so one lease cannot push the mark past every later lease.
+3. With `[daemon] require_seq = true`, a v1 table is `seq_required`.
+4. The cold rule (below): `lease_state_cold`.
+5. `lease_stale` if seq is at or below the high-water mark, or the table is v1 and a v2 lease has applied (the v2 latch).
+
+Then the nonce is consumed and the state file is written with the new mark, the latch and the nonce, in one file, before the lease takes effect; a failed write is `lease_state` and leaves the mark where it was. An earlier-issued lease delivered after a later one is therefore `lease_stale` (a revocation cannot be rolled back), and a stale renewal cannot move the deadline.
+
+Rollout: a v1 table is accepted until any v2 lease has applied (unless `require_seq`). A daemon from before batch B reads `sinetd-listen-v2` as `bad_table` after spending the nonce, a determinate refusal that changes no listener. Deploy daemons first, then the control plane, then set `require_seq = true`, the production setting. It defaults to false so that order works.
+
+## State file
+
+`nonce_file` (default `/run/sinetd/nonces`) holds `sinetd-state/2`, strictly parsed:
+
+```text
+sinetd-state/2
+key=<hex SHA-256 of the raw control public key>
+host=<host_id>
+seq=<high-water mark, 0 when none>
+v2=<1 once a v2 lease has applied, else 0>
+<nonce_hex> <expires_unix>
+...
+```
+
+`seq` and `v2` agree (`seq=0` exactly when `v2=0`). A mark or an expiry later than the daemon's clock plus 330 s, more than 4096 nonces, a duplicate, an empty line or any other deviation is malformed. The file is written as a fresh 0600 temp file, fsynced, renamed into place, and the directory fsynced.
+
+At start, a missing, unreadable or malformed file, the older nonce-only `sinetd-nonces/1` format (not migrated: it has no mark), or a file for another control key or host makes the daemon cold, with mark 0 and no latch: it refuses any lease expiring within 300 seconds of its start (`lease_state_cold`) and accepts a later-expiring one. Every lease an earlier instance could have applied expires by then, so the cold rule covers both replay and order across the lost state. While cold nothing is written; the mark and the latch are kept in memory and enforced, and the first write once now reaches the floor carries them. After that every lease is written (the warm latch), even if the clock steps back.
+
+`sinetd reset-state` (root only) removes the state file, for a mark that has run ahead of the control plane; stop the daemon first. The next start is cold. When the clock is strictly after `expires_unix`, fleet listeners close and the process stays up. The next valid lease opens them again.
 
 `source=local` does not accept grants. With no lease yet, fleet mode is degraded, reason `no_lease`. After a lapse the reason is `lapsed`.
 
@@ -53,6 +96,8 @@ are rejected before their frame is read. Socket mode remains 0600.
 ```json
 {"v":1,"ok":true,"instance_id":"0123456789abcdef0123456789abcdef","generation":1,"table_sha256":"<64 lowercase hex digits>","expires_unix":1800000060,"listeners":1}
 ```
+
+`table_sha256` is the SHA-256 of the exact payload of the lease last applied or renewed (v2 included), so a receipt names the exact grant.
 
 A refusal has `ok:false` and a stable `error` token, with the daemon's observed
 state in the remaining fields. No active fleet table means an empty hash and
@@ -89,5 +134,7 @@ renewal, deployment and test instructions. The agent verifies the lease itself,
 then sinetd independently verifies it. Both must pin the same control key and
 host ID. The agent pins the local daemon's Unix peer uid with `--listen-uid`.
 
-`internal/lease/testdata/listen-vector.json` is a Node-issued public test
-vector, shared with the SystemAPI agent. It is not a deployment credential.
+`internal/lease/testdata/listen-vector.json` (a non-empty v2 table with the
+pinned seq 1800000000000000) and `listen-vector-v1.json` are Node-issued
+public test vectors, byte-identical to SystemAPI's `controlplane/testdata`.
+They are not deployment credentials.

@@ -84,6 +84,10 @@ func TestSeqRollbackRefused(t *testing.T) {
 	if err := s.nonces.Remember(nonceOf('a'), nf.now()); err != nil {
 		t.Fatalf("a stale refusal spent the nonce: %v", err)
 	}
+	// Another lease at exactly the mark (a fresh nonce) is stale too.
+	if err := s.ApplyGrant(os.Getuid(), nf.seqFrame(t, "", nonceOf('d'), us(now+1, 0), now+90)); code(err) != "lease_stale" {
+		t.Fatalf("a lease at the mark: %v", err)
+	}
 }
 
 func (n *nonceFleet) now() time.Time { return time.Unix(n.clock.Load(), 0) }

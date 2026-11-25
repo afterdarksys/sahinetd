@@ -14,7 +14,7 @@ The usual loop applies: build as local commits, adversarial review, fix, verify 
 | --- | --- | --- |
 | A | H2, M3, M4, L6 to L9, I10, the untested checks | built on this branch |
 | P | H1, the privilege model, with points 1 and 2 below | built on `fix/privilege-model` (decision: option (a)); see "Batch P" |
-| B | M5 (signed order and restart replay), with point 3 | cross-repo: sinetd plus systemapi.io `feat/sinetd-listen` |
+| B | M5 (signed order and restart replay), with point 3 | built on `feat/lease-seq` (from `fix/privilege-model`) with systemapi.io `feat/sinetd-listen`; see "Batch B" |
 | A, recheck | R1 to R4, the nonce hardening (H), the smaller notes | built on this branch |
 
 ## Decision for Ryan (decided: option (a), capabilities from the supervisor)
@@ -614,6 +614,42 @@ The re-check of `ec41360` held Q1 to Q5 and asked for four small changes.
 - **Later design: no root unit.** A supervisor feature that creates a unit's runtime directory (owner, mode, under `/run`, before the start, as systemd's `RuntimeDirectory=`) would remove `sinetd-dirs.json` and the root step entirely.
 - **`TestDumpableOnlyAfterRestore` is a tripwire, not a proof.** It matches the names `PR_SET_DUMPABLE` and `redumpable`; a raw `prctl` syscall, a constant under another name or a call through a function value would get past it. It catches the regressions seen so far (the unlocked call after a spawn, a call before the switch back); `TestPrivilegeNeverDumpableWhileSwitched` is the behavioural check, and it samples a race.
 
+## Batch B: signed lease order (M5), as built
+
+Branch `feat/lease-seq` from `fix/privilege-model` at `9f03c4d`, with systemapi.io `feat/sinetd-listen` (control plane and agent). The reviewer's `probe/m5.js` reproduced it: deliver B (a later revocation), then A (issued earlier, fresh nonce, later expiry): A applied and rolled the table back; a stale same-table renewal shortened the deadline.
+
+Design, as built (each claim checked against the code):
+- **The seq is inside the signed payload, not the envelope.** The agent's verifier accepts only envelope `v:1`, and `payload_sha256` = SHA-256(`listen\n` + payload) already signs the payload, so a seq there is signed with no envelope change; the receipt's `table_sha256` = SHA-256(payload) then covers it, binding a receipt to the exact grant with no receipt or agent change. Verified: `lease.Verify` hashes the whole payload; the agent's `deliverListen` compares the receipt hash to SHA-256 of the payload it forwarded.
+- **Canonical table v2:** `sinetd-listen-v2`, `seq=<1..9007199254740991, no leading zeros>`, then `n=` and the rows exactly as v1 (`lease.SplitSeq` returns the v1-equivalent table; `lease.Parse` is unchanged). The control plane rewrites the API's v1 header to `sinetd-listen-v2\nseq=<seq>\n`.
+- **seq** is the control plane's issue time in microseconds, strictly increasing per host (`cp_listen_seq`, `GREATEST(last+1, now)`, in the `listen_grant` audit transaction, the lease signed with the same `now`).
+- **Checks, in `applyGrantLocked` after `Verify` and the expiry check, before the nonce is spent:** `bad_seq` (malformed, or outside (expires-330)*10^6 <= seq <= expires*10^6, tying a seq to its own lease), `seq_required` (v1 with `require_seq`), the cold rule, then `lease_stale` (seq at or below the mark, or v1 once the v2 latch is set).
+- **State file `sinetd-state/2`** replaces `sinetd-nonces/1`: `key=` (the control key fingerprint), `host=`, `seq=` (mark), `v2=` (latch), then the nonce lines; the mark, the latch and the nonce are written together (temp, fsync, rename, directory fsync) before the lease takes effect; a failed write is `lease_state` and leaves the mark. Migration: a `sinetd-nonces/1` file is not migrated (it has no mark): `lease_state_legacy`, cold. A missing, malformed, or other-key/other-host file is cold with mark 0.
+- **Cold rule and latches.** While cold nothing is written; the mark and the latch are kept in memory and enforced, and the first warm write carries them (`TestSeqColdThenWarm`). Every lease an earlier instance could have applied expires by start + 300, so the cold rule covers order across lost state as it covers replay.
+- **Same table** is decided on the hash of the v1-equivalent rows (`rowsHash`), so a new seq does not rebind; the receipt's `table_sha256` is updated to the new payload. A later seq with a shorter expiry is accepted.
+- **Break-glass:** `sinetd reset-state [--config path]`, root only, removes the state file by fd from `/` without following links, with the daemon's directory rules; anything but a regular file is refused with the reason.
+- **Rollout:** v1 and v2 accepted, v1 only until the latch is set; `[daemon] require_seq = true` refuses v1 (`seq_required`). An old sinetd reads `sinetd-listen-v2` as `bad_table` after spending the nonce, determinate and changing nothing (its `Parse` refuses any other header). Order: daemons, control plane, then `require_seq`.
+
+Departures and decisions:
+- **`require_seq` defaults to false.** True would refuse every v1 grant a not-yet-upgraded control plane signs, breaking the daemons-first order; the latch already makes v1 stale on a daemon once it has applied v2, so the residual is v1 leases from a control plane that never signs v2. It is the documented production setting once the control plane signs v2.
+- **The order of the checks** puts `seq_required` and `bad_seq` before the cold rule and `lease_stale` after it. All refuse before the nonce is spent, so the order changes only the code reported.
+- **A loaded mark beyond the daemon's clock plus 330 s is malformed (cold, mark 0)**, the same rule the nonce lines already had. Keeping it instead would refuse every lease until the clock caught up. Either way the cold rule assumes the clock did not step back.
+- **New codes** in the receipt and `Code`: `bad_seq`, `lease_stale`, `seq_required`, `lease_state_legacy`, `lease_state_mismatch` (the last two only in the start log).
+
+Tests: `TestSplitSeq`, `TestSeqWindow`, `TestSeqTable`, `TestStateMetadata` (lease); `TestSeqRollbackRefused` (the m5 probe, and a second lease at the mark), `TestSeqRenewalOrder` (stale shortening refused, later seq with shorter expiry accepted, generation kept, receipt hash, no rebind, v1 after v2), `TestSeqV1ToV2SameTable`, `TestSeqRestart` (replay and an older lease refused after a restart, the state text), `TestSeqOutsideWindow`, `TestRequireSeq`, `TestSeqStateMismatchCold` (other key, other host, legacy), `TestSeqColdThenWarm`, `TestSeqWriteFailureKeepsMark` (serve); `TestRequireSeqOption` (config); `TestResetStateRefusals`, `TestResetStateRoot` (Linux, root), `TestResetStateCommand`; `TestSystemAPIListenVector` (both vectors). End to end, systemapi.io `tests/listen-daemon.test.js` runs the m5 probe, renewals, a restart, the cold start and `require_seq` against the built binary, and `systemapi-agent` `TestListenRealDaemon` runs a Node-issued v2 lease through the real agent dispatcher into this daemon, an older seq refused, a revocation, and a cold daemon refusing the same lease.
+
+| Mutation | Result |
+| --- | --- |
+| seq: leading zero, above MaxSeq, non-digit accepted | killed (`TestSplitSeq`) |
+| window without the low bound / the high bound | killed (`TestSeqWindow`, `TestSeqOutsideWindow`) |
+| state: no key/host check, host only, key only | killed (`TestStateMetadata`, `TestSeqStateMismatchCold`) |
+| state: legacy read as bad, no latch/mark consistency, no mark ceiling, latch always written 0 | killed (`TestStateMetadata`, `TestSeqRestart`) |
+| no `bad_seq` check, no `require_seq` check | killed (`TestSeqOutsideWindow`, `TestRequireSeq`) |
+| no stale check for v2, `<` for `<=`, no v1-after-latch check | killed (`TestSeqRollbackRefused`, `TestSeqRenewalOrder`, `TestSeqRestart`) |
+| mark or latch not written; mark not kept in memory; mark not loaded; mark moved on a failed write; written while cold | killed (`TestSeqRestart`, `TestSeqColdThenWarm`, `TestSeqStateMismatchCold`, `TestSeqWriteFailureKeepsMark`, the cold tests) |
+| same table on the payload hash; receipt hash not renewed; rows parsed from the v2 payload; state bound to a wrong key | killed (`TestSeqV1ToV2SameTable`, `TestSeqRenewalOrder`, the v2 tests, every warm test) |
+| `lease_stale` not a known code (receipt says `backend`) | killed (`TestSeqRollbackRefused`) |
+| reset-state: no root check (macOS, as a user), no regular-file check, no directory rules, links followed, local file accepted, run_as root accepted | killed (`TestResetStateRefusals`, `TestResetStateRoot`) |
+
 ## Integration points (raised before the review)
 
 1. **Caps under sahinit.** This is the decision above, and it is folded into batch P.
@@ -630,7 +666,7 @@ What this contract adds to sinetd's threat notes:
 - a concurrent client's plaintext: H2;
 - local fd exhaustion as a permanent outage: M3;
 - an allow list that does not apply: M4, L9;
-- lease replay and rollback: M5;
+- lease replay and rollback: M5 (batch B: a signed seq, a persisted high-water mark and v2 latch);
 - a planted pid file: L7;
 - a signed table that asks for root: I10.
 
