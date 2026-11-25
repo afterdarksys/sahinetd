@@ -133,3 +133,24 @@ func TestSetupDirsRefuses(t *testing.T) {
 		})
 	}
 }
+
+// An existing state directory that passes the daemon's rules but is
+// narrower than upstream_root beneath it needs (0700, not 0711) is refused
+// with the reason and left unchanged, not reported ok and not widened.
+func TestSetupDirsRefusesNarrowMode(t *testing.T) {
+	needRoot(t)
+	base := setupBase(t)
+	f := setupFile(t, base, "65532:65532", true)
+	mkdirMode(t, filepath.Join(base, "run"), 0o755)
+	st := mkdirMode(t, filepath.Join(base, "run", "sinetd"), 0o700)
+	chown(t, st, 65532, 65532, 0o700)
+	var out bytes.Buffer
+	err := SetupDirs(f, true, &out)
+	if Code(err) != "state_dir" || !strings.Contains(err.Error(), "is mode 0700, but upstream sockets beneath it need 0711") ||
+		!strings.Contains(out.String(), "refuse "+st) || strings.Contains(out.String(), "ok "+st) {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	if got := ownerMode(t, st); got != "65532:65532 0700 dir=true" {
+		t.Errorf("changed: %s", got)
+	}
+}

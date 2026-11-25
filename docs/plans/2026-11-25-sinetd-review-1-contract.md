@@ -609,6 +609,7 @@ Accepted as untestable: `fchown`/`fchmod` by path instead of by fd differs only 
 The re-check of `ec41360` held Q1 to Q5 and asked for four small changes.
 
 - **Parent-death signal, as it is.** The kernel checks the signal against the dying daemon's credentials, so a 65532 daemon's children of another uid never get it (as the README says); the helper's re-arm matters only for a root daemon's children (and a lab child keeps os/exec's). The comments in `child_linux.go` and `cred_linux.go` now say so; the prctl stays for the root case (`TestRootDaemonDeathEndsChild`).
+- **`upstream_root`.** setup-dirs makes it the daemon's, 0711, so an upstream server of another uid cannot bind there; the README says root makes a per-upstream subdirectory owned by that server's uid, reached through the 0711 traversal. An existing state directory at or above `upstream_root` that passes the daemon's rules but is narrower than 0711 is now refused with the reason (refuse, never fix) instead of reported `ok`: `TestSetupDirsRefusesNarrowMode`.
 
 ## Integration points (raised before the review)
 

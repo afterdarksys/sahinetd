@@ -255,8 +255,16 @@ func (w *setupWalk) check(fd int, p string) error {
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return fmt.Errorf("state_dir: %s is not a directory", p)
 	}
-	if _, leaf := w.leaves[p]; leaf {
-		return leafRule(p, st.Uid, uint32(st.Mode), uint32(w.uid))
+	if want, leaf := w.leaves[p]; leaf {
+		if err := leafRule(p, st.Uid, uint32(st.Mode), uint32(w.uid)); err != nil {
+			return err
+		}
+		// At or above upstream_root other uids must traverse (0711). An
+		// existing directory is never changed, so a narrower one is refused.
+		if x := want & 0o011; uint32(st.Mode)&x != x {
+			return fmt.Errorf("state_dir: %s is mode %04o, but upstream sockets beneath it need %04o so their servers can reach them; it is left as it is", p, uint32(st.Mode)&0o7777, want)
+		}
+		return nil
 	}
 	return parentRule(p, st.Uid, uint32(st.Mode), uint32(w.uid))
 }
