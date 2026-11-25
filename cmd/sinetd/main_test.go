@@ -214,3 +214,37 @@ func TestSetupDirsCommand(t *testing.T) {
 		}
 	}
 }
+
+// reset-state: usage errors are 2; a local file is 1 with the reason; as a
+// user, a fleet file is root_required and nothing is removed.
+func TestResetStateCommand(t *testing.T) {
+	if code, _, _ := runCapture(t, "reset-state", "extra"); code != 2 {
+		t.Fatalf("extra argument: %d", code)
+	}
+	if code, _, _ := runCapture(t, "reset-state", "--bogus"); code != 2 {
+		t.Fatalf("unknown flag: %d", code)
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := "version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\n"
+	if code, _, errText := runCapture(t, "reset-state", "--config", writeConfig(t, local)); code != 1 || !strings.Contains(errText, "source_local") {
+		t.Fatalf("local: %d %q", code, errText)
+	}
+	if os.Geteuid() == 0 {
+		return
+	}
+	state := filepath.Join(dir, "nonces")
+	if err := os.WriteFile(state, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ids := strconv.Itoa(os.Geteuid()) + ":" + strconv.Itoa(os.Getegid())
+	fleet := "version = \"sinetd/1\"\n\n[daemon]\nsource = \"fleet\"\nhost_id = \"h\"\nnonce_file = \"" + state + "\"\ngrant_socket = \"" + filepath.Join(dir, "g.sock") + "\"\nrun_as = \"" + ids + "\"\n"
+	if code, _, errText := runCapture(t, "reset-state", "--config", writeConfig(t, fleet)); code != 1 || !strings.Contains(errText, "root_required") {
+		t.Fatalf("as a user: %d %q", code, errText)
+	}
+	if _, err := os.Lstat(state); err != nil {
+		t.Fatalf("removed as a user: %v", err)
+	}
+}

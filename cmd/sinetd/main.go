@@ -1,6 +1,6 @@
 // Command sinetd is the SAH inetd. It checks a config, runs the daemon,
-// reloads it, reports one allow-list decision, or creates the daemon's
-// state directories.
+// reloads it, reports one allow-list decision, creates the daemon's state
+// directories, or removes its lease state file.
 package main
 
 import (
@@ -47,6 +47,8 @@ func run(args []string) int {
 		return cmdDebug(args[1:])
 	case "setup-dirs":
 		return cmdSetupDirs(args[1:])
+	case "reset-state":
+		return cmdResetState(args[1:])
 	default:
 		usage()
 		return 2
@@ -54,7 +56,7 @@ func run(args []string) int {
 }
 
 func usage() {
-	fmt.Fprintln(stderr, "usage: sinetd check|run|reload|debug|setup-dirs [--config path]")
+	fmt.Fprintln(stderr, "usage: sinetd check|run|reload|debug|setup-dirs|reset-state [--config path]")
 }
 
 func fail(err error) int {
@@ -186,6 +188,31 @@ func cmdSetupDirs(args []string) int {
 		if serve.Code(err) == "backend" {
 			return fail(err)
 		}
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return 0
+}
+
+// cmdResetState is root's break-glass: it removes the fleet daemon's lease
+// state file (serve.ResetState), so the next start is cold. Stop the
+// daemon first. A failure prints its whole message.
+func cmdResetState(args []string) int {
+	fs := newSet("reset-state")
+	cfg := fs.String("config", defaultConfig, "config path")
+	if err := fs.Parse(args); err != nil {
+		usage()
+		return 2
+	}
+	if fs.NArg() != 0 {
+		usage()
+		return 2
+	}
+	f, err := config.LoadDirs(*cfg)
+	if err != nil {
+		return fail(err)
+	}
+	if err := serve.ResetState(f, stdout); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
