@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -136,6 +137,14 @@ func TestReloadHangsUpSleep(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, _, errText := runCapture(t, "reload", "--pid", path)
+	if runtime.GOOS == "linux" {
+		// The pid is not running sinetd: reload refuses to signal it
+		// (review 1 L7).
+		if code != 1 || !strings.Contains(errText, "pid_mismatch") {
+			t.Fatalf("code %d stderr %q", code, errText)
+		}
+		return
+	}
 	if code != 0 {
 		t.Fatalf("code %d stderr %q", code, errText)
 	}
