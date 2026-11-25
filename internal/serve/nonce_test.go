@@ -246,6 +246,51 @@ func TestNonceStaleTempsRemoved(t *testing.T) {
 	}
 }
 
+// Recheck 3: a .nonces-* temp file another uid owns is left alone (T2).
+func TestNonceStaleTempsOtherOwner(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to chown")
+	}
+	dir := t.TempDir()
+	path := warmNonces(t, dir)
+	other := filepath.Join(dir, ".nonces-other")
+	writeMode(t, other, []byte("x"), 0o600)
+	if err := os.Chown(other, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	mine := filepath.Join(dir, ".nonces-mine")
+	writeMode(t, mine, []byte("x"), 0o600)
+	nf := nonceFixture(t, path)
+	nf.start(t)
+	if _, err := os.Lstat(other); err != nil {
+		t.Fatalf("another uid's temp file was removed: %v", err)
+	}
+	if _, err := os.Lstat(mine); err == nil {
+		t.Fatal("this uid's temp file was kept")
+	}
+}
+
+// Recheck 3: the cleanup does not follow a symlinked state directory (T6).
+func TestNonceStaleTempsSymlinkedDir(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	warmNonces(t, real)
+	leftover := filepath.Join(real, ".nonces-1")
+	writeMode(t, leftover, []byte("x"), 0o600)
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	nf := nonceFixture(t, filepath.Join(link, "nonces"))
+	nf.start(t)
+	if _, err := os.Lstat(leftover); err != nil {
+		t.Fatalf("the cleanup followed a symlinked directory: %v", err)
+	}
+}
+
 // Recheck 2, item 4: the scan reads at most maxTempScan entries.
 func TestNonceStaleTempsBounded(t *testing.T) {
 	dir := t.TempDir()
