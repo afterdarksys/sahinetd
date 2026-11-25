@@ -5,9 +5,11 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/afterdarksys/sinetd/internal/policy"
 	"golang.org/x/sys/unix"
 )
 
@@ -66,17 +68,48 @@ func (s *Server) now() time.Time {
 	return time.Now()
 }
 
+// denyLog limits refusal log lines to one a second per service, carrying
+// the count of lines left out since the last one: a forged-source UDP flood
+// (or any flood of refused peers) must not turn into a log flood (review 1
+// L9). Metrics still count every decision, and accepts are always logged.
+type denyLog struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+	held map[string]int
+}
+
+// allow reports whether a refusal for service is logged now, and how many
+// were left out before it.
+func (d *denyLog) allow(service string, now time.Time) (bool, int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.last == nil {
+		d.last, d.held = map[string]time.Time{}, map[string]int{}
+	}
+	if t, ok := d.last[service]; ok && now.Sub(t) < time.Second {
+		d.held[service]++
+		return false, 0
+	}
+	n := d.held[service]
+	d.last[service], d.held[service] = now, 0
+	return true, n
+}
+
 func (s *Server) decision(service, peer, local, decision, backend string) {
 	if s.metrics != nil {
 		s.metrics.Add(service, decision)
 	}
-	s.logger().Info("decision",
-		"service", service,
-		"peer", peer,
-		"local", local,
-		"decision", decision,
-		"backend", backend,
-	)
+	args := []any{"service", service, "peer", peer, "local", local, "decision", decision, "backend", backend}
+	if decision != string(policy.Accept) {
+		ok, held := s.denies.allow(service, s.now())
+		if !ok {
+			return
+		}
+		if held > 0 {
+			args = append(args, "suppressed", held)
+		}
+	}
+	s.logger().Info("decision", args...)
 }
 
 func (s *Server) exitLog(service string, status int, dur time.Duration) {

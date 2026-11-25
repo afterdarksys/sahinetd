@@ -45,6 +45,7 @@ type Server struct {
 	metrics *metrics.Reg
 	pinned  ed25519.PublicKey
 	nonces  *lease.Nonces
+	denies  denyLog
 
 	applyMu sync.Mutex
 	mu      sync.Mutex
