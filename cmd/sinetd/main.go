@@ -177,7 +177,8 @@ func cmdSetupDirs(args []string) int {
 		usage()
 		return 2
 	}
-	f, err := config.Load(*cfg)
+	// Only what setup-dirs needs: root parses no key or certificate.
+	f, err := config.LoadDirs(*cfg)
 	if err != nil {
 		return fail(err)
 	}

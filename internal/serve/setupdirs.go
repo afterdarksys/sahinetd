@@ -59,12 +59,7 @@ func stateDirs(f *config.File) []stateDir {
 	if f.MetricsNet == "unix" {
 		set[filepath.Dir(filepath.Clean(f.MetricsAddr))] = true
 	}
-	upstreams := f.Source == "fleet" && f.UpstreamRootSet
-	for _, svc := range f.Services {
-		if f.Source == "local" && svc.Backend == "proxy" && strings.HasPrefix(svc.Upstream, "/") {
-			upstreams = true
-		}
-	}
+	upstreams := (f.Source == "fleet" && f.UpstreamRootSet) || (f.Source == "local" && f.UnixUpstream)
 	if upstreams {
 		set[f.UpstreamRoot] = true
 	}

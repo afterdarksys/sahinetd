@@ -194,6 +194,16 @@ func TestSetupDirsCommand(t *testing.T) {
 	if _, err := os.Lstat(st); !os.IsNotExist(err) {
 		t.Fatalf("--print made %s: %v", st, err)
 	}
+	// A TLS service whose key and certificate are missing does not stop
+	// it: setup-dirs reads no key (config.LoadDirs).
+	tls := writeConfig(t, body+"run_as = \""+ids+"\"\n\n[[service]]\nname = \"tls\"\nlisten = \"tcp/127.0.0.1:9443\"\nbackend = \"exec\"\n"+
+		"command = [\"/bin/cat\"]\nuser = \"70001\"\ngroup = \"70001\"\ntls = true\ncert = \"/nonexistent/c.pem\"\nkey = \"/nonexistent/k.pem\"\nallow = [\"127.0.0.0/8\"]\n")
+	if code, _, errText := runCapture(t, "check", "--config", tls); code != 1 {
+		t.Fatalf("check accepted missing key material: %q", errText)
+	}
+	if code, out, errText := runCapture(t, "setup-dirs", "--print", "--config", tls); code != 0 || !strings.Contains(out, "create "+st) {
+		t.Fatalf("setup-dirs with missing key material: %d %q %q", code, out, errText)
+	}
 	if os.Geteuid() != 0 {
 		code, out, errText = runCapture(t, "setup-dirs", "--config", cfg)
 		if code != 1 || !strings.Contains(errText, "root_required") || !strings.Contains(out, "create "+st) {

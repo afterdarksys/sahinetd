@@ -53,8 +53,10 @@ type File struct {
 	UpstreamRoot string
 	// UpstreamRootSet is whether the file names upstream_root itself.
 	UpstreamRootSet bool
-	CertDir         string
-	PIDFile         string
+	// UnixUpstream is whether a local proxy service names a Unix upstream.
+	UnixUpstream bool
+	CertDir      string
+	PIDFile      string
 	// NonceFile holds consumed lease nonces across restarts (fleet).
 	NonceFile string
 	// RunAs is set when the file names run_as, the uid and gid the daemon
@@ -187,6 +189,29 @@ func Load(path string) (*File, error) {
 	return f, nil
 }
 
+// LoadDirs reads path as Load does, for `sinetd setup-dirs`, which runs as
+// root: it checks the file as strictly (unknown fields, version, source,
+// run_as, the state paths, upstream_root, metrics, the id lists and the
+// service count), but reads no other file and stats nothing: no control
+// key, no certificate or private key, no command, no user database. Of the
+// services it reads only whether a proxy names a Unix upstream, which must
+// still be under upstream_root.
+func LoadDirs(path string) (*File, error) {
+	body, err := ReadTrusted(path, maxFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errors.New("config_missing")
+		}
+		return nil, err
+	}
+	f, err := parseFile(body, path, true)
+	if err != nil {
+		return nil, err
+	}
+	f.Path = path
+	return f, nil
+}
+
 // Parse validates TOML bytes. path is recorded for errors and reloads; the
 // bytes are not read from disk, so Parse does not check permissions. Load does.
 func Parse(body []byte, path string) (*File, error) {
@@ -199,6 +224,11 @@ func Parse(body []byte, path string) (*File, error) {
 }
 
 func parse(body []byte, path string) (*File, error) {
+	return parseFile(body, path, false)
+}
+
+// parseFile is parse; dirsOnly stops after the daemon table (LoadDirs).
+func parseFile(body []byte, path string, dirsOnly bool) (*File, error) {
 	if len(body) > maxFile {
 		return nil, errors.New("file_size")
 	}
@@ -289,6 +319,20 @@ func parse(body []byte, path string) (*File, error) {
 		return nil, err
 	}
 	f.MetricsNet, f.MetricsAddr = netw, addr
+	if dirsOnly {
+		if len(raw.Service) > maxServices {
+			return nil, errors.New("too_many_services")
+		}
+		for _, rs := range raw.Service {
+			if rs.Backend == "proxy" && strings.HasPrefix(rs.Upstream, "/") {
+				if err := ValidateUpstream(rs.Upstream, f.UpstreamRoot); err != nil {
+					return nil, err
+				}
+				f.UnixUpstream = src == "local"
+			}
+		}
+		return f, nil
+	}
 	if src == "fleet" {
 		if err := fleetIdentity(f); err != nil {
 			return nil, err
@@ -317,6 +361,9 @@ func parse(body []byte, path string) (*File, error) {
 			if err := checkMaterial(&svc, f); err != nil {
 				return nil, err
 			}
+		}
+		if src == "local" && svc.Backend == "proxy" && strings.HasPrefix(svc.Upstream, "/") {
+			f.UnixUpstream = true
 		}
 		f.Services = append(f.Services, svc)
 	}

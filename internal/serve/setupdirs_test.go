@@ -176,11 +176,11 @@ func TestStateDirsList(t *testing.T) {
 	if got := list(f); got != "/run/m 0700,/run/p 0700" {
 		t.Errorf("local: %s", got)
 	}
-	f.Services = []config.Service{{Backend: "proxy", Upstream: "/run/p/up/db.sock"}}
+	f.UnixUpstream = true
 	if got := list(f); got != "/run/m 0700,/run/p 0711,/run/p/up 0711" {
 		t.Errorf("local with a Unix upstream: %s", got)
 	}
-	f.Services, f.Source, f.MetricsNet = nil, "fleet", "tcp"
+	f.UnixUpstream, f.Source, f.MetricsNet = false, "fleet", "tcp"
 	if got := list(f); got != "/run/g 0700,/run/n 0700,/run/p 0700" {
 		t.Errorf("fleet: %s", got)
 	}
