@@ -21,7 +21,8 @@ func procAttr(svc config.Service) (*syscall.SysProcAttr, error) {
 	// No Credential: the forked child stays the daemon's uid until it has
 	// exec'd the helper, which takes the service's ids itself
 	// (child_linux.go), and sets Pdeathsig again, since its uid change
-	// clears it.
+	// clears it. Pdeathsig reaches a child only where the daemon may
+	// signal it: a lab child, or a root daemon's.
 	attr := &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
 	if svc.UID >= 0 && (!lease.ValidID(svc.UID) || !lease.ValidID(svc.GID)) {
 		return nil, errors.New("drop_failed")

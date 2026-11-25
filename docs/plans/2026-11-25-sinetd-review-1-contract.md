@@ -604,6 +604,12 @@ Tests (`serve/setupdirs_test.go`, `serve/setupdirs_linux_test.go`, `cmd/sinetd/m
 
 Accepted as untestable: `fchown`/`fchmod` by path instead of by fd differs only if the directory is swapped between the calls, a race no test reaches on demand; every parent on the way is root's or the daemon's and not writable by anyone else, so only root or the daemon could swap it.
 
+### Recheck 3 of batch P: follow-ups
+
+The re-check of `ec41360` held Q1 to Q5 and asked for four small changes.
+
+- **Parent-death signal, as it is.** The kernel checks the signal against the dying daemon's credentials, so a 65532 daemon's children of another uid never get it (as the README says); the helper's re-arm matters only for a root daemon's children (and a lab child keeps os/exec's). The comments in `child_linux.go` and `cred_linux.go` now say so; the prctl stays for the root case (`TestRootDaemonDeathEndsChild`).
+
 ## Integration points (raised before the review)
 
 1. **Caps under sahinit.** This is the decision above, and it is folded into batch P.

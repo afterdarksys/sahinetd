@@ -134,7 +134,11 @@ func childExec(args []string) string {
 // changed, and a thread that disagrees with the first ends the process.
 // The filesystem ids follow the effective ones. The uid change clears the
 // parent-death signal os/exec set, so it is set again, and a parent that
-// already died ends the helper. EPERM is drop_denied.
+// already died ends the helper. The kernel checks that signal against the
+// dying daemon's credentials, so it is delivered only where the daemon may
+// signal the child: a root daemon's (no supervisor). A 65532 daemon's
+// children of another uid never get it; the supervisor's cgroup kill bounds
+// them. EPERM is drop_denied.
 func setIDs(uid, gid int) string {
 	ppid := unix.Getppid()
 	if err := syscall.Setgroups(nil); err != nil {
