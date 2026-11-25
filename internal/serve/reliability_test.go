@@ -11,6 +11,7 @@ import (
 	"github.com/afterdarksys/sinetd/internal/lease"
 	"github.com/afterdarksys/sinetd/internal/policy"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -192,5 +193,31 @@ func TestUDPDefaultTimeout(t *testing.T) {
 	}
 	if lim.Admit(time.Now()) != policy.Accept {
 		t.Fatal("instance leak")
+	}
+}
+
+// Recheck 2, item 2: a reload whose file names another run_as is
+// run_as_mismatch, and the running generation and file stay.
+func TestReloadRefusesOtherRunAs(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sinetd.toml")
+	svc := fmt.Sprintf("[[service]]\nname = \"echo\"\nlisten = \"tcp/127.0.0.1:0\"\nbackend = \"exec\"\ncommand = [%q, \"echo\"]\nallow = [\"127.0.0.0/8\"]\n", helperBin)
+	body := func(uid int) []byte {
+		return []byte(fmt.Sprintf("version = \"sinetd/1\"\n\n[daemon]\nsource = \"local\"\nrun_as = \"%d:%d\"\n\n%s", uid, os.Getegid(), svc))
+	}
+	writeMode(t, path, body(os.Geteuid()), 0o644)
+	f, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := start(t, f, nil)
+	addr := s.LocalAddr("echo").String()
+	g := s.grantResult(nil).Generation
+	writeMode(t, path, body(os.Geteuid()+1), 0o644)
+	if err := s.Reload(); code(err) != "run_as_mismatch" {
+		t.Fatalf("reload naming another run_as: %v", err)
+	}
+	if s.File != f || s.LocalAddr("echo").String() != addr || s.grantResult(nil).Generation != g {
+		t.Fatal("the refused reload changed the running generation")
 	}
 }
