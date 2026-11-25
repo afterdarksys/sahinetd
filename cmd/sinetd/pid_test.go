@@ -58,7 +58,11 @@ func helperDaemon(t *testing.T, bin, pidPath string, cred *syscall.Credential) c
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	t.Cleanup(func() {
+		if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Error(err)
+		}
+	})
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		if b, err := os.ReadFile(pidPath); err == nil && string(b) == strconv.Itoa(cmd.Process.Pid)+"\n" {
@@ -203,7 +207,11 @@ func installCopy(t *testing.T) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
