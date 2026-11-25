@@ -18,6 +18,9 @@ func TestMain(m *testing.M) {
 		case "echo", "accept", "udp", "hold", "block":
 			runHelper(os.Args[1])
 			os.Exit(0)
+		case "peerdial":
+			peerDial(os.Args[2])
+			os.Exit(0)
 		}
 	}
 	path, err := installHelper()
