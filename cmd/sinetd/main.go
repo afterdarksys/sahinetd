@@ -56,6 +56,9 @@ func run(args []string) int {
 }
 
 func dispatch(args []string) int {
+	if skillMode(args) {
+		return runSkill(args)
+	}
 	if len(args) == 0 {
 		usage()
 		return 2

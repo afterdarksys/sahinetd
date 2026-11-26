@@ -13,11 +13,16 @@ sinetd reload [--config path] [--pid path]
 sinetd debug  --service name --peer ip [--config path]
 sinetd setup-dirs [--config path] [--print]
 sinetd reset-state [--config path]
+sinetd codes [--json]
+sinetd version [--json]
+sinetd --skill
 ```
 
 `check` exits 0 and prints nothing when the file is usable. It exits 1 on overlap, a missing binary, a bad certificate, or an allow list that does not parse. `run` refuses the same input. `reload` sends SIGHUP to the pid in `--pid`, or to `pid_file` from the config. A bad generation keeps the running one. The pid file must be a regular file, not a symlink, and not group- or other-writable. A non-root caller needs it owned by root or itself. Root accepts the file the daemon wrote as its own uid, but then the process must run as the file's owner (`pid_owner`). On Linux the process must run the same executable as `sinetd reload` (`pid_mismatch`), which root can check only with `CAP_SYS_PTRACE` (a host root has it; a default container does not), and the signal goes through a pidfd, so a reused pid is never signalled. After the binary is replaced by rename (an upgrade), the daemon still runs the old file, so `reload` from the new one is `pid_mismatch`: restart the unit instead, which is what loads the new code anyway. `debug` prints `accept` or `deny` for one peer against the file's allow list and does not bind. `setup-dirs` creates the daemon's state directories, as root, before it starts (see [Privilege model](#privilege-model)). `reset-state` is root's break-glass for the lease state file (see [Fleet](#fleet)).
 
 Exit 1 is a failed check or run. Exit 2 is usage.
+
+For agents and scripts: `check`, `debug`, `reload`, `setup-dirs --print`, `codes` and `version` take `--json` and then print exactly one JSON object on stdout (`"v": 1`, `"ok"`, and on failure `"code"` and `"message"`), with the same exit code and stderr as without it; a refused command line with `--json` is a `usage` object. `sinetd codes` prints every stable code with its meaning and fix (also `docs/codes.md`, generated from the same table). `sinetd version` lists the config schema, lease payloads, state format and features. `sinetd --skill` prints a usage guide for AI agents, embedded in the binary; `skills/install.sh` installs it from a checkout. The shapes are in `docs/plans/2026-11-26-agent-ux-contract.md`.
 
 `[daemon] run_as = "65532:65532"` names the uid and gid the daemon runs as. `run` refuses to start as anyone else (`run_as_mismatch`), and `check` reads private keys as that identity would, so `check` run as root accepts exactly the key layouts the daemon can load. Without `run_as`, `check` judges keys as the user running it. Set it whenever `check` and `run` run as different users.
 
