@@ -1,0 +1,1 @@
+{"v":1,"ok":false,"code":"bad_config","message":"The config file is not valid TOML or has an unknown field, a command was given no config or pid file it needs, or the pid file does not hold a pid above 1.","pid_file":"$DIR/pid1"}

@@ -1,6 +1,8 @@
 // Command sinetd is the SAH inetd. It checks a config, runs the daemon,
 // reloads it, reports one allow-list decision, creates the daemon's state
-// directories, or removes its lease state file.
+// directories, or removes its lease state file. For agents and scripts it
+// also prints its code catalog (codes), its version and capabilities
+// (version), an embedded guide (--skill), and --json results (json.go).
 package main
 
 import (
@@ -31,32 +33,46 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
+// commands are sinetd's subcommands. version's features name some of them.
+var commands = map[string]func([]string) int{
+	"check":       cmdCheck,
+	"run":         cmdRun,
+	"reload":      cmdReload,
+	"debug":       cmdDebug,
+	"setup-dirs":  cmdSetupDirs,
+	"reset-state": cmdResetState,
+	"codes":       cmdCodes,
+	"version":     cmdVersion,
+}
+
+// run dispatches args. Exit 2 is only ever a usage error, written before
+// any output; with --json anywhere on the line it is also a usage object.
 func run(args []string) int {
+	code := dispatch(args)
+	if code == 2 && wantJSON(args) {
+		writeJSON(usageJSON())
+	}
+	return code
+}
+
+func dispatch(args []string) int {
 	if len(args) == 0 {
 		usage()
 		return 2
 	}
-	switch args[0] {
-	case "check":
-		return cmdCheck(args[1:])
-	case "run":
-		return cmdRun(args[1:])
-	case "reload":
-		return cmdReload(args[1:])
-	case "debug":
-		return cmdDebug(args[1:])
-	case "setup-dirs":
-		return cmdSetupDirs(args[1:])
-	case "reset-state":
-		return cmdResetState(args[1:])
-	default:
+	cmd, ok := commands[args[0]]
+	if !ok {
 		usage()
 		return 2
 	}
+	return cmd(args[1:])
 }
 
+const usageLine = "usage: sinetd check|run|reload|debug|setup-dirs|reset-state [--config path]"
+
 func usage() {
-	fmt.Fprintln(stderr, "usage: sinetd check|run|reload|debug|setup-dirs|reset-state [--config path]")
+	fmt.Fprintln(stderr, usageLine)
+	fmt.Fprintln(stderr, "       sinetd codes|version [--json]; sinetd --skill")
 }
 
 func fail(err error) int {
@@ -73,6 +89,7 @@ func newSet(name string) *flag.FlagSet {
 func cmdCheck(args []string) int {
 	fs := newSet("check")
 	cfg := fs.String("config", defaultConfig, "config path")
+	asJSON := fs.Bool("json", false, "print one JSON object")
 	if err := fs.Parse(args); err != nil {
 		usage()
 		return 2
@@ -81,7 +98,11 @@ func cmdCheck(args []string) int {
 		usage()
 		return 2
 	}
-	if _, err := config.Load(*cfg); err != nil {
+	f, err := config.Load(*cfg)
+	if *asJSON {
+		return checkJSON(*cfg, f, err)
+	}
+	if err != nil {
 		return fail(err)
 	}
 	return 0
@@ -113,6 +134,7 @@ func cmdReload(args []string) int {
 	fs := newSet("reload")
 	cfg := fs.String("config", defaultConfig, "config path")
 	pid := fs.String("pid", "", "pid file")
+	asJSON := fs.Bool("json", false, "print one JSON object")
 	if err := fs.Parse(args); err != nil {
 		usage()
 		return 2
@@ -121,21 +143,30 @@ func cmdReload(args []string) int {
 		usage()
 		return 2
 	}
-	path := *pid
-	if path == "" {
-		f, err := config.Load(*cfg)
+	res := reloadResult{V: 1}
+	done := func(err error) int {
+		if *asJSON {
+			return reloadJSON(res, err)
+		}
 		if err != nil {
 			return fail(err)
+		}
+		return 0
+	}
+	path := *pid
+	if path == "" {
+		res.Config = *cfg
+		f, err := config.Load(*cfg)
+		if err != nil {
+			return done(err)
 		}
 		path = f.PIDFile
 	}
 	if path == "" {
-		return fail(errors.New("bad_config"))
+		return done(errors.New("bad_config"))
 	}
-	if err := signalPID(path); err != nil {
-		return fail(err)
-	}
-	return 0
+	res.PIDFile = path
+	return done(signalPID(path))
 }
 
 func cmdDebug(args []string) int {
@@ -143,6 +174,7 @@ func cmdDebug(args []string) int {
 	cfg := fs.String("config", defaultConfig, "config path")
 	name := fs.String("service", "", "service name")
 	peer := fs.String("peer", "", "peer address")
+	asJSON := fs.Bool("json", false, "print one JSON object")
 	if err := fs.Parse(args); err != nil {
 		usage()
 		return 2
@@ -152,6 +184,9 @@ func cmdDebug(args []string) int {
 		return 2
 	}
 	f, err := config.Load(*cfg)
+	if *asJSON {
+		return debugJSON(*cfg, f, err, *name, *peer)
+	}
 	if err != nil {
 		return fail(err)
 	}
@@ -171,27 +206,37 @@ func cmdSetupDirs(args []string) int {
 	fs := newSet("setup-dirs")
 	cfg := fs.String("config", defaultConfig, "config path")
 	print := fs.Bool("print", false, "print what would be done")
+	asJSON := fs.Bool("json", false, "print the plan as one JSON object (with --print)")
 	if err := fs.Parse(args); err != nil {
 		usage()
 		return 2
 	}
-	if fs.NArg() != 0 {
+	if fs.NArg() != 0 || *asJSON && !*print {
 		usage()
 		return 2
 	}
 	// Only what setup-dirs needs: root parses no key or certificate.
 	f, err := config.LoadDirs(*cfg)
+	if *asJSON {
+		return setupJSON(*cfg, f, err)
+	}
 	if err != nil {
 		return fail(err)
 	}
 	if err := serve.SetupDirs(f, !*print, stdout); err != nil {
-		if serve.Code(err) == "backend" {
-			return fail(err)
-		}
-		fmt.Fprintln(stderr, err)
-		return 1
+		return setupFail(err)
 	}
 	return 0
+}
+
+// setupFail prints a setup-dirs failure: its whole message, which says
+// what is wrong, unless it has no stable code.
+func setupFail(err error) int {
+	if serve.Code(err) == "backend" {
+		return fail(err)
+	}
+	fmt.Fprintln(stderr, err)
+	return 1
 }
 
 // cmdResetState is root's break-glass: it removes the fleet daemon's lease
@@ -225,13 +270,7 @@ func decide(f *config.File, name, peer string) (string, error) {
 	if f == nil {
 		return "", errors.New("bad_config")
 	}
-	var svc *config.Service
-	for i := range f.Services {
-		if f.Services[i].Name == name {
-			svc = &f.Services[i]
-			break
-		}
-	}
+	svc := findService(f, name)
 	if svc == nil {
 		return "", errors.New("bad_name")
 	}
@@ -239,6 +278,16 @@ func decide(f *config.File, name, peer string) (string, error) {
 		return "accept", nil
 	}
 	return "deny", nil
+}
+
+// findService returns the file's service called name, or nil.
+func findService(f *config.File, name string) *config.Service {
+	for i := range f.Services {
+		if f.Services[i].Name == name {
+			return &f.Services[i]
+		}
+	}
+	return nil
 }
 
 // signalPID sends SIGHUP to the pid in path. The file must be a regular

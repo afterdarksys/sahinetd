@@ -1,0 +1,1 @@
+{"v":1,"ok":false,"code":"bad_name","message":"A service name is not 1 to 63 lowercase letters, digits and dashes starting with a letter, or debug was given a name that is not in the file.","config":"$DIR/git.toml","service":"svn"}

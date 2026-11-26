@@ -1,0 +1,1 @@
+{"v":1,"ok":false,"code":"bad_path","message":"A path field is empty where it is needed, not absolute, not clean, or holds a NUL byte.","config":"$DIR/bad_path.toml","field":"nonce_file"}

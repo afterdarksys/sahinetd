@@ -1,0 +1,1 @@
+{"v":1,"ok":true,"config":"$DIR/git.toml","service":"git","peer":"127.0.0.9","decision":"accept","rule":"allow","net":"127.0.0.0/8","index":1}

@@ -1,0 +1,1 @@
+{"v":1,"ok":true,"config":"$DIR/empty.toml","service":"git","peer":"127.0.0.1","decision":"deny","rule":"empty_allow"}

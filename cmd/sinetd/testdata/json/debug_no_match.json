@@ -1,0 +1,1 @@
+{"v":1,"ok":true,"config":"$DIR/git.toml","service":"git","peer":"192.0.2.1","decision":"deny","rule":"no_match"}

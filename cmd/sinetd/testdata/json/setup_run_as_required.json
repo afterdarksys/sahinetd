@@ -1,0 +1,1 @@
+{"v":1,"ok":false,"code":"run_as_required","message":"setup-dirs or reset-state needs [daemon] run_as and the file has none.","config":"$DIR/norunas.toml","apply":false,"steps":[],"tmpfiles":[]}

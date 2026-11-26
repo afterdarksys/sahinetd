@@ -1,0 +1,1 @@
+{"v":1,"ok":false,"code":"bad_allow","message":"An allow entry is not a CIDR, the list has more than 32 entries, or a unix: listener has an allow list.","config":"$DIR/bad_allow2.toml","service":"git"}

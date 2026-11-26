@@ -17,7 +17,7 @@ A test fails the build when the source can emit a code that is not here, or when
 | `bad_backend` | A service's backend is not exec or proxy. | Set backend to "exec" or "proxy". |
 | `bad_bind` | A bind value is not loopback, public or a literal IP address, or is 0.0.0.0 or ::. | Use bind = "loopback", "public" or one specific IP address. |
 | `bad_cert` | A TLS service is missing cert or key, a non-TLS service names one, or the certificate, key or client CA cannot be read, parsed or paired. | Name both cert and key only with tls = true, and check the files exist, parse as PEM, belong together and pass the key layout rules. |
-| `bad_config` | The config file is not valid TOML, has an unknown field, or a command was given no config or pid file it needs. | Fix the TOML at the reported field, remove unknown fields, or give reload a pid file with --pid or pid_file. |
+| `bad_config` | The config file is not valid TOML or has an unknown field, a command was given no config or pid file it needs, or the pid file does not hold a pid above 1. | Fix the TOML or remove the unknown field (--json names it), or give reload a pid file holding the daemon's pid with --pid or pid_file. |
 | `bad_control_pubkey` | The control public key file is unreadable, not a trusted file, or not a base64 32-byte Ed25519 key. | Write the control plane's base64 Ed25519 public key to control_pub_file, owned by root and not group- or other-writable. |
 | `bad_cps` | A cps value is not n/seconds with n from 1 to 1000000 and seconds from 1 to 86400. | Write cps as, for example, "20/10". |
 | `bad_expiry` | A grant's lease has no positive expiry. | Have the control plane sign the lease with an expiry; the daemon changed nothing. |
@@ -109,6 +109,7 @@ A test fails the build when the source can emit a code that is not here, or when
 | `udp_tls` | A UDP service sets tls = true. | Remove tls from the UDP service; sinetd's TLS is TCP only. |
 | `unix_unreachable` | A unix: listener admits only the daemon's uid, which no child or other client has outside the lab or a root daemon. | Use a TCP listener, or a proxy with a Unix upstream, for that service. |
 | `upstream_on_exec` | An exec service, or a signed exec row, names an upstream. | Remove upstream from the exec service, or make it a proxy service. |
+| `usage` | The command line is not one sinetd accepts. | Run sinetd with no arguments for the usage lines, or sinetd --skill for the guide. |
 | `wait_allow` | A TCP wait exec service without TLS has an allow list that does not admit every peer that can reach its socket. | Allow every peer for that address family (0.0.0.0/0, ::/0, or all of 127.0.0.0/8 on loopback), set tls = true, or drop wait. |
 
 ## Other stable words

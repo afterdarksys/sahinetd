@@ -67,8 +67,9 @@ func TestCatalogShape(t *testing.T) {
 }
 
 // gate is the code set serve.Code passed before the catalog existed (the
-// knownCode switch at 8bed5d9). The catalog is that set plus usage, so
-// moving the gate onto the catalog changed no emitted code.
+// knownCode switch at 8bed5d9). The catalog is that set plus usage, the
+// code of a refused command line under --json, so moving the gate onto
+// the catalog changed no emitted code.
 var gate = []string{
 	"overlap", "exec_relative", "exec_not_found", "bad_allow", "no_public_addr",
 	"config_perm", "config_symlink", "config_missing", "file_size", "bad_idle",
@@ -93,7 +94,7 @@ var gate = []string{
 }
 
 func TestGateUnchanged(t *testing.T) {
-	want := append([]string(nil), gate...)
+	want := append([]string{"usage"}, gate...)
 	sort.Strings(want)
 	var got []string
 	for _, e := range Catalog {
@@ -178,7 +179,7 @@ func scan(t *testing.T, pats []*regexp.Regexp) map[string]string {
 func TestCatalogMatchesSource(t *testing.T) {
 	emitted := scan(t, emitPatterns)
 	others := scan(t, otherPatterns)
-	for _, must := range []string{"backend", "bad_allow", "wait_allow", "drop_denied", "child_timeout", "grant_path", "kill_failed", "lease_state_ahead", "state_dir"} {
+	for _, must := range []string{"backend", "bad_allow", "wait_allow", "drop_denied", "child_timeout", "grant_path", "kill_failed", "lease_state_ahead", "state_dir", "usage"} {
 		if _, ok := emitted[must]; !ok {
 			t.Errorf("scanner did not find %s in the source", must)
 		}
