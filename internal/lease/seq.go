@@ -18,10 +18,14 @@ import (
 // enforced by the caller (serve.applyGrantLocked). It does not order v1
 // tables, which carry no sequence.
 
+// PayloadV2 is the first line of a v2 (sequenced) listen table, the
+// payload name `sinetd version` lists.
+const PayloadV2 = "sinetd-listen-v2"
+
 const (
 	// tablePrefixV2 starts a sequenced table: line 2 is seq=<n>, then the
 	// v1 body (n=<count> and the rows) exactly as v1.
-	tablePrefixV2 = "sinetd-listen-v2\n"
+	tablePrefixV2 = PayloadV2 + "\n"
 	// MaxSeq is the largest sequence: 2^53-1, the largest integer the
 	// control plane's JavaScript represents exactly.
 	MaxSeq = 9007199254740991

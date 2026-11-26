@@ -18,7 +18,9 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -34,10 +36,13 @@ const (
 	maxArgv     = 32
 	maxArg      = 256
 	maxAllow    = 32
-	version     = "sinetd/1"
+	version     = Schema
 	// DefaultInstances is the cap when a service omits instances.
 	DefaultInstances = 40
 )
+
+// Schema is the config file's version, the one schema this build reads.
+const Schema = "sinetd/1"
 
 // PrimaryIPv4 resolves bind=public. Tests replace it. The default returns
 // the first non-loopback global-unicast IPv4 on an up interface.
@@ -243,7 +248,7 @@ func parseFile(body []byte, path string, dirsOnly bool) (*File, error) {
 		return nil, fmt.Errorf("bad_config: %w", err)
 	}
 	if undec := md.Undecoded(); len(undec) > 0 {
-		return nil, fmt.Errorf("bad_config: unknown field %s", undec[0])
+		return nil, unknownField(undec[0].String())
 	}
 	if raw.Version != version {
 		return nil, errors.New("bad_version")
@@ -351,20 +356,23 @@ func parseFile(body []byte, path string, dirsOnly bool) (*File, error) {
 	for _, rs := range raw.Service {
 		svc, err := buildService(rs, raw.Defaults, f)
 		if err != nil {
+			if nameOK(rs.Name) {
+				err = &Detail{Service: rs.Name, Err: err}
+			}
 			return nil, err
 		}
 		if _, ok := seenName[svc.Name]; ok {
-			return nil, fmt.Errorf("duplicate_name: %s", svc.Name)
+			return nil, &Detail{Service: svc.Name, Err: fmt.Errorf("duplicate_name: %s", svc.Name)}
 		}
 		seenName[svc.Name] = struct{}{}
 		key := svc.Proto + " " + svc.Addr
 		if other, ok := seenAddr[key]; ok {
-			return nil, fmt.Errorf("overlap: %s and %s", other, svc.Name)
+			return nil, &Detail{Service: svc.Name, Err: fmt.Errorf("overlap: %s and %s", other, svc.Name)}
 		}
 		seenAddr[key] = svc.Name
 		if src == "local" {
 			if err := checkMaterial(&svc, f); err != nil {
-				return nil, err
+				return nil, &Detail{Service: svc.Name, Err: err}
 			}
 		}
 		if src == "local" && svc.Backend == "proxy" && strings.HasPrefix(svc.Upstream, "/") {
@@ -1007,9 +1015,70 @@ func parseMetrics(s string) (string, string, error) {
 
 func absPath(what, p string) error {
 	if p == "" || !filepath.IsAbs(p) || strings.ContainsRune(p, 0) || filepath.Clean(p) != p {
-		return fmt.Errorf("bad_path: %s", what)
+		return &Detail{Field: what, Err: fmt.Errorf("bad_path: %s", what)}
 	}
 	return nil
+}
+
+// Detail says which service or field an error is about, for `sinetd
+// check --json`. Its text is the wrapped error's, unchanged, so the
+// printed code and serve.Code are the same with or without it.
+type Detail struct {
+	Service string
+	Field   string
+	Err     error
+}
+
+func (d *Detail) Error() string { return d.Err.Error() }
+
+func (d *Detail) Unwrap() error { return d.Err }
+
+// unknownField is bad_config for an unknown key. The key is the field
+// detail only in a plain spelling of at most 64 bytes, so a quoted key
+// cannot carry arbitrary file text into JSON output.
+func unknownField(key string) error {
+	err := fmt.Errorf("bad_config: unknown field %s", key)
+	if len(key) == 0 || len(key) > 64 {
+		return err
+	}
+	for _, r := range key {
+		if r != '_' && r != '.' && r != '-' && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') {
+			return err
+		}
+	}
+	return &Detail{Field: key, Err: err}
+}
+
+// Fields returns every key of the sinetd/1 schema: the top-level keys and
+// tables (version, defaults, daemon, service) and each key inside them,
+// sorted. It is read from the decoder's own struct tags.
+func Fields() []string {
+	set := map[string]bool{}
+	var walk func(t reflect.Type)
+	walk = func(t reflect.Type) {
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			tag := f.Tag.Get("toml")
+			if tag == "" {
+				continue
+			}
+			set[tag] = true
+			ft := f.Type
+			for ft.Kind() == reflect.Slice || ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if ft.Kind() == reflect.Struct {
+				walk(ft)
+			}
+		}
+	}
+	walk(reflect.TypeOf(rawFile{}))
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func nameOK(s string) bool {

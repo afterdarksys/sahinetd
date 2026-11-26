@@ -17,8 +17,12 @@ import (
 // fields, argv on a proxy row, an upstream on an exec row, and a bind that
 // is not loopback or public. It does not resolve addresses or open files.
 
+// PayloadV1 is the first line of a v1 listen table, the payload name
+// `sinetd version` lists.
+const PayloadV1 = "sinetd-listen-v1"
+
 const (
-	tablePrefix = "sinetd-listen-v1\n"
+	tablePrefix = PayloadV1 + "\n"
 	maxServices = 64
 	maxArgv     = 32
 	maxArg      = 256
@@ -148,7 +152,7 @@ func Parse(text string) ([]Row, error) {
 		return nil, errors.New("bad_table")
 	}
 	lines = lines[:len(lines)-1]
-	if len(lines) < 2 || lines[0] != "sinetd-listen-v1" {
+	if len(lines) < 2 || lines[0] != PayloadV1 {
 		return nil, errors.New("bad_table")
 	}
 	n, err := parseHeaderCount(lines[1], "n")

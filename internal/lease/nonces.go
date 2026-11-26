@@ -33,7 +33,9 @@ const NonceStateMax = 4096
 // is lease_state_legacy and the daemon starts cold, which refuses every
 // lease an earlier instance could have applied.
 const (
-	stateHeader       = "sinetd-state/2\n"
+	// StateFormat is the state file's format, which `sinetd version` lists.
+	StateFormat       = "sinetd-state/2"
+	stateHeader       = StateFormat + "\n"
 	legacyStateHeader = "sinetd-nonces/1\n"
 )
 
