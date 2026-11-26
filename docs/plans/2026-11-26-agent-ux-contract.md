@@ -148,3 +148,20 @@ Frontmatter (`name`, `description`), then:
 - `version`: lists equal the constants; features are sorted and each is a command, flag or config field.
 - Mutation checks, each confirmed then reverted: a new `errors.New("brand_new_code")` fails the drift test; a code removed from the catalog fails it; the skill mentioning `--nonexistent` fails the honesty test; a renamed JSON field fails the golden test.
 - Verify: macOS `go vet ./... && go test ./...`; Linux `go vet` for amd64, arm64, arm and 386; Linux `go test -race ./...` as root and as `1000:1000` in a privileged `--init` `golang:1.26` container, on an rsync copy, not a bind mount of the worktree.
+
+## Amendments after review (2026-11-26)
+
+An independent review of `be47627` asked for these; the cross-tool rules (a to g) bind sahinit too.
+
+- Advice, not commands. A catalog `fix` and the skill never tell an agent to weaken a control, escalate or change state. A fix that edits the config, keys, units, ownership or modes, widens an allow list, reloads or restarts gives the step to a person ("a person can ...", "the operator decides ..."), safest option first. `TestFixesAreAdvice` fails a fix holding a banned phrase (as root, sudo, chmod, chown, restart, reload, 0.0.0.0/0, ::/0, disable, remove, drop, set, add, write, install, give, make, edit, change, start, stop, reset-state, ...) unless it names a person or the operator. The skill says to propose a fix to the person.
+- Codes that are not literals. `TestNoDynamicCodes` fails on `fmt.Errorf("%...`, `fmt.Errorf(<non-literal>` or `errors.New(<non-literal>)` outside the reviewed sites (listen.go: 8, exec.go: 1).
+- Unknown keys. `field` echoes an unknown key only when it is lowercase snake_case words of 1 to 12 letters joined by dots, at most 40 bytes; otherwise it is left out. A no-secret test covers token-like keys, bad values, a `--password=` argument, key paths and a bad allow entry.
+- Control bytes. Every path field refuses bytes below 0x20 and 0x7f: `bad_path` (with `field`), or the socket path's own code (`bad_listen`, `metrics_addr`, `bad_upstream`); `command[0]` is `bad_path` with `"field":"command"`. `setup-dirs --json` is built from `serve.PlanDirs`'s structured steps, not by parsing text; a test proves the steps render to exactly the text.
+- Read-only split. `readOnly(args)` in `cmd/sinetd` is the table; the skill's two marked lists (`<!-- read-only -->`, `<!-- state-changing -->`) must agree with it, list every command, and put every command that refuses `--json` in the state-changing list. The debug rule sentences come from `ruleDoc`.
+- a. A usage error with `--json` given as a flag always prints the usage object (unknown command and `--skill --json` included).
+- b. `usage` holds every usage line, joined by a newline.
+- c. `--json` as the value of another flag is not a JSON request: `--config --json` names a file `--json` and is an ordinary error with no object. Detection walks the arguments knowing which flags take a value (`config`, `pid`, `service`, `peer`), instead of scanning raw tokens.
+- d. `--json`, `-json`, and `--json=<v>` for any `v` `strconv.ParseBool` reads as true; `--json=false` is not a request.
+- e. Schema and format identifiers in `version` are lists of strings.
+- f. Catalog meanings and fixes are plain text: `TestPlainText` refuses backticks, `**`, links and list or heading markers.
+- g. `message` is always the catalog sentence for `code`.

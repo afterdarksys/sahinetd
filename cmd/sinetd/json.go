@@ -31,6 +31,14 @@ import (
 // jsonUsage is the code of a refused command line.
 const jsonUsage = "usage"
 
+// ruleDoc says what each debug rule means; the agent guide quotes it.
+var ruleDoc = map[string]string{
+	ruleAllow:      "the first entry that holds the peer, named by `net` and its `index` in `allow`",
+	ruleNoMatch:    "no entry holds the peer",
+	ruleEmptyAllow: "the list is empty, which denies every peer",
+	ruleBadPeer:    "the peer is not an IP address",
+}
+
 // The rules debug --json reports.
 const (
 	ruleAllow      = "allow"

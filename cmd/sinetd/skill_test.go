@@ -275,10 +275,21 @@ func TestSkillHonest(t *testing.T) {
 
 	printed := map[string]string{}
 	ran, spans := 0, 0
-	inFence, lang := false, ""
+	inFence, lang, mark, blockMark := false, "", "", ""
+	listed := map[string]string{}
 	for i, line := range strings.Split(text, "\n") {
 		where := "line " + strconv.Itoa(i+1)
+		if line == "<!-- read-only -->" || line == "<!-- state-changing -->" {
+			mark = strings.TrimSuffix(strings.TrimPrefix(line, "<!-- "), " -->")
+			continue
+		}
 		if strings.HasPrefix(line, "```") {
+			if !inFence {
+				blockMark, mark = mark, ""
+				if strings.TrimPrefix(line, "```") == "sh" && blockMark == "" {
+					t.Errorf("%s: an sh block must be marked read-only or state-changing", where)
+				}
+			}
 			if inFence {
 				inFence = false
 			} else {
@@ -299,9 +310,12 @@ func TestSkillHonest(t *testing.T) {
 				if len(words) == 0 {
 					continue
 				}
+				if readOnly(words) != (blockMark == "read-only") {
+					t.Errorf("%s: %q is listed %s, but readOnly says %v", where, line, blockMark, readOnly(words))
+				}
+				listed[words[0]] = blockMark
 				if words[0] == "run" {
-					t.Errorf("%s: an example must never start the daemon", where)
-					continue
+					continue // listed, never run: it is the daemon
 				}
 				args := make([]string, len(words))
 				for j, w := range words {
@@ -363,6 +377,36 @@ func TestSkillHonest(t *testing.T) {
 	for _, cmd := range []string{"check", "debug"} {
 		if out := printed[cmd]; out == "" || !strings.Contains(text, "\n"+out+"\n") {
 			t.Errorf("no JSON example line is what the %s example prints: %q", cmd, out)
+		}
+	}
+	// Every command is listed, and every command that refuses --json is
+	// listed as state-changing (and readOnly says so).
+	for c := range commands {
+		if _, ok := listed[c]; !ok {
+			t.Errorf("command %s is in no marked list", c)
+		}
+	}
+	if listed["--skill"] != "read-only" {
+		t.Error("--skill is not in the read-only list")
+	}
+	probe := map[string][]string{"debug": {"--service", "git", "--peer", "127.0.0.1"}}
+	for c := range commands {
+		args := append([]string{c, "--json", "--config", cfgPath}, probe[c]...)
+		if c == "codes" || c == "version" {
+			args = []string{c, "--json"}
+		}
+		code, _, _ := runCapture(t, args...)
+		if code == 2 && (readOnly([]string{c}) || listed[c] == "read-only") {
+			t.Errorf("%s refuses --json but is listed read-only", c)
+		}
+	}
+	// The debug rules are described as the binary documents them.
+	if !strings.Contains(text, "`decision` is `accept` or `deny`") {
+		t.Error("decision values")
+	}
+	for r, doc := range ruleDoc {
+		if !strings.Contains(text, "`"+r+"` ("+doc+")") {
+			t.Errorf("rule %s is not described as %q", r, doc)
 		}
 	}
 	// Each listed config value is one its field accepts.

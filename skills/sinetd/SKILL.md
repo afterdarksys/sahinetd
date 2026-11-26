@@ -19,6 +19,7 @@ It is not an HTTP router, a load balancer, an SSH server or a firewall. It does 
 
 Read-only, safe to run:
 
+<!-- read-only -->
 ```sh
 sinetd check --config /etc/sinetd/sinetd.toml --json
 sinetd debug --config /etc/sinetd/sinetd.toml --service git --peer 10.8.0.5 --json
@@ -33,9 +34,11 @@ sinetd --skill
 - `setup-dirs --print` shows the state directories the daemon needs, as steps (`create`, `ok`, `refuse`) and `systemd-tmpfiles` lines, and changes nothing.
 - `codes` prints every code with its meaning and fix; `version` prints the build, the formats it reads, and its features.
 
-Change state, need a human:
+Change state, need a human (never run these unasked):
 
+<!-- state-changing -->
 ```sh
+sinetd run --config /etc/sinetd/sinetd.toml
 sinetd reload --config /etc/sinetd/sinetd.toml --json
 sinetd setup-dirs --config /etc/sinetd/sinetd.toml
 sinetd reset-state --config /etc/sinetd/sinetd.toml
@@ -60,17 +63,20 @@ Every object starts with `"v": 1` and `"ok"`. On failure it has `"code"` (a stab
 {"v":1,"ok":false,"code":"usage","message":"The command line is not one sinetd accepts.","usage":"usage: sinetd check|run|reload|debug|setup-dirs|reset-state [--config path]"}
 ```
 
-- `debug`: `decision` is `accept` or `deny`; `rule` is `allow` (with the matching `net` and its `index` in `allow`), `no_match`, `empty_allow` (an empty list denies everyone) or `bad_peer` (not an IP address).
+- `debug`: `decision` is `accept` or `deny`; `rule` is `allow` (the first entry that holds the peer, named by `net` and its `index` in `allow`), `no_match` (no entry holds the peer), `empty_allow` (the list is empty, which denies every peer) or `bad_peer` (the peer is not an IP address).
 - `setup-dirs`: each step has an `action`; a `refuse` step's `message` says what is wrong with which path.
 - `reload`: `pid_file` is the file signalled.
-- An unknown or misplaced flag is exit 2, and with `--json` on the line stdout gets a `usage` object; `--json` is not accepted by `run` or `reset-state`, and `setup-dirs` takes it only with `--print`.
+- An unknown or misplaced flag is exit 2, and with `--json` given as a flag stdout gets a `usage` object, whose `usage` holds every usage line; `--json` is not accepted by `run` or `reset-state`, and `setup-dirs` takes it only with `--print`.
 
-For any code, look it up with `sinetd codes --json` and follow its `fix`. The common ones: `config_perm` (fix the config or pid file's owner or mode), `bad_cert` (also a private key with the wrong owner or mode), `drop_required` (an exec service needs its own `user` and `group`), `wait_allow`, `public_allow`, `exec_not_found` (under sahinit also a program outside `/usr`), `state_dir` (run `setup-dirs --print`), `pid_mismatch` (restart the unit instead of reload), `backend` (an error with no stable code; its text is withheld, so check the files and processes involved).
+For any code, look it up with `sinetd codes --json` and propose its `fix` to the person; a fix that edits the config, keys, units, ownership or modes, or that reloads or restarts, is the person's step. The common ones: `config_perm` (the config or pid file's owner or mode), `bad_cert` (also a private key with the wrong owner or mode), `drop_required` (an exec service needs its own `user` and `group`), `wait_allow`, `public_allow`, `exec_not_found` (under sahinit also a program outside `/usr`), `state_dir` (run `setup-dirs --print`), `pid_mismatch`, `backend` (an error with no stable code; its text is withheld, so check the files and processes involved).
 
 `sinetd version --json` lists `config_schemas`, `lease_payloads`, `state_formats` and `features` (for example `require_seq`, `setup_dirs`, `lab_exec_as_daemon`). Test for a feature there before relying on it.
 
 ## Guarantees and limits
 
+- A catalog `fix` is advice to show the person, not a step for you to run.
+- `message` is the catalog's generic sentence for the code, not the specific cause; the cause is in `service`, `field`, a `refuse` step, or the daemon's log.
+- `--json` counts only as a flag (`--json`, `--json=true` or another true spelling such as `--json=1`; `--json=false` is not a request): in `sinetd check --config --json` it is the name of a config file, so that is an ordinary error with no object.
 - A UDP allow list is checked against the datagram's source address, which a sender can forge: it is a filter, not authentication.
 - `debug` judges the allow list only. It does not apply instances, cps, TLS, a `unix:` listener's peer uid, or, in fleet mode, the signed table the daemon is actually serving.
 - A TCP `wait` service hands its listening socket to the child, so the allow list cannot gate later connections; sinetd refuses one unless the list already admits every peer (`wait_allow`), or TLS is on.

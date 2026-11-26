@@ -45,6 +45,30 @@ var commands = map[string]func([]string) int{
 	"version":     cmdVersion,
 }
 
+// readOnly reports whether a command line changes nothing on the host:
+// check, debug, codes, version, --skill, and setup-dirs with --print.
+// run, reload, reset-state and setup-dirs without --print change state and
+// are a person's step (the agent guide lists them so, and a test checks).
+func readOnly(args []string) bool {
+	if skillMode(args) {
+		return true
+	}
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "check", "debug", "codes", "version":
+		return true
+	case "setup-dirs":
+		for _, a := range args[1:] {
+			if a == "--print" || a == "-print" || a == "--print=true" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // run dispatches args. Exit 2 is only ever a usage error, written before
 // any output; with --json anywhere on the line it is also a usage object.
 func run(args []string) int {
