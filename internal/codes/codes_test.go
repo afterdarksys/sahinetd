@@ -66,6 +66,68 @@ func TestCatalogShape(t *testing.T) {
 	}
 }
 
+// banned are phrases that tell the reader to weaken a control, escalate or
+// change state. A fix sentence may hold one only when it gives the step to
+// a person (fix text is advice for a person, never an agent's command).
+var banned = []string{
+	"as root", "sudo", "chmod", "chown", "restart", "reload", "0.0.0.0/0", "::/0", "127.0.0.0/8",
+	"disable", "remove", "drop", "set ", "unset", "add ", "write ", "install", "give ", "make ",
+	"allow every", "admit", "edit", "change", "delete", "start", "stop", "reset-state", "rename",
+	"enrol", "bring up", "capabilit", "lab_exec_as_daemon", "kill", "put back", "point ", "move ",
+	"create", "widen", "grant ", "chgrp", "setup-dirs --config", "run setup-dirs", "rm ",
+}
+
+// attributed reports whether s gives its step to a person.
+func attributed(s string) bool {
+	l := strings.ToLower(s)
+	return strings.Contains(l, "a person") || regexp.MustCompile(`\boperator('s)?\b`).MatchString(l)
+}
+
+// bannedIn returns the first banned phrase in s, or "".
+func bannedIn(s string) string {
+	l := strings.ToLower(s)
+	for _, b := range banned {
+		// A phrase starts at a word boundary: "--skill" is not "kill".
+		if regexp.MustCompile(`(^|[^a-z0-9_-])` + regexp.QuoteMeta(b)).MatchString(l) {
+			return b
+		}
+	}
+	return ""
+}
+
+func TestFixesAreAdvice(t *testing.T) {
+	for _, e := range Catalog {
+		if b := bannedIn(e.Fix); b != "" && !attributed(e.Fix) {
+			t.Errorf("%s: fix %q says %q without giving the step to a person", e.Code, e.Fix, b)
+		}
+	}
+	// The lint catches the fixes this rule replaced.
+	for _, old := range []string{
+		"Allow every peer for that address family (0.0.0.0/0, ::/0, or all of 127.0.0.0/8 on loopback), set tls = true, or drop wait.",
+		"Check the daemon runs, then reload as host root, or restart the unit, which is needed anyway after a binary upgrade.",
+		"chown the file to root (or the daemon for its own pid file) and chmod go-w it.",
+		"Restart the unit to apply the change; the running generation is kept.",
+		"Add the id to the unit's sandbox lists and to [daemon] setuid_to and setgid_to, or use a listed id.",
+	} {
+		if bannedIn(old) == "" || attributed(old) {
+			t.Errorf("the lint passes the old fix %q", old)
+		}
+	}
+}
+
+// Meanings and fixes are plain text: no markdown, no links.
+func TestPlainText(t *testing.T) {
+	for _, e := range Catalog {
+		for _, s := range []string{e.Meaning, e.Fix} {
+			for _, m := range []string{"`", "**", "](", "http://", "https://", "<a ", "\n"} {
+				if strings.Contains(s, m) || strings.HasPrefix(s, "#") || strings.HasPrefix(s, "- ") {
+					t.Errorf("%s: %q is not plain text (%q)", e.Code, s, m)
+				}
+			}
+		}
+	}
+}
+
 // gate is the code set serve.Code passed before the catalog existed (the
 // knownCode switch at 8bed5d9). The catalog is that set plus usage, the
 // code of a refused command line under --json, so moving the gate onto
@@ -215,6 +277,54 @@ func TestCatalogMatchesSource(t *testing.T) {
 		_, b := others[o.Token]
 		if !a && !b {
 			t.Errorf("Other lists %s, which nothing emits", o.Token)
+		}
+	}
+}
+
+// dynamic finds an error whose code is not a literal: a format starting
+// with a verb, or errors.New or fmt.Errorf of a non-literal. Such a code
+// would pass the literal scan and become backend at run time.
+var dynamic = regexp.MustCompile(`fmt\.Errorf\("%|fmt\.Errorf\([^"]|errors\.New\([^"]`)
+
+// dynamicSites are the known helper sites, with how many each file has:
+// listenUnix and prepareSocket take their code as a parameter (callers
+// pass grant_path, bad_listen or metrics_addr, scanned above), and
+// runChild returns childStatus's word, whose literals are scanned. A new
+// site, here or elsewhere, fails until it is reviewed and counted.
+var dynamicSites = map[string]int{
+	"internal/serve/listen.go": 8,
+	"internal/serve/exec.go":   1,
+}
+
+func TestNoDynamicCodes(t *testing.T) {
+	got := map[string]int{}
+	for _, dir := range []string{"cmd", "internal"} {
+		err := filepath.WalkDir(filepath.Join(repoRoot, dir), func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+				return err
+			}
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			if n := len(dynamic.FindAll(b, -1)); n > 0 {
+				rel, _ := filepath.Rel(repoRoot, p)
+				got[filepath.ToSlash(rel)] = n
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for f, n := range got {
+		if dynamicSites[f] != n {
+			t.Errorf("%s has %d errors with a non-literal code, %d reviewed: give each a literal code", f, n, dynamicSites[f])
+		}
+	}
+	for f, n := range dynamicSites {
+		if got[f] != n {
+			t.Errorf("%s: %d reviewed dynamic sites, found %d", f, n, got[f])
 		}
 	}
 }
