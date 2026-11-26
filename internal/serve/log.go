@@ -9,13 +9,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/afterdarksys/sinetd/internal/codes"
 	"github.com/afterdarksys/sinetd/internal/policy"
 	"golang.org/x/sys/unix"
 )
 
 // Code is the stable token of an error, the text before the first colon.
-// Errors that are not a known code become "backend" so a dial address is
-// not written to the log.
+// Errors that are not a code in the catalog (package codes) become
+// "backend" so a dial address is not written to the log.
 func Code(err error) string {
 	if err == nil {
 		return ""
@@ -33,32 +34,9 @@ func Code(err error) string {
 	return "backend"
 }
 
+// knownCode is the catalog's gate: only a listed code leaves the process.
 func knownCode(s string) bool {
-	switch s {
-	case "overlap", "exec_relative", "exec_not_found", "bad_allow", "no_public_addr",
-		"config_perm", "config_symlink", "config_missing", "file_size", "bad_idle",
-		"bad_instances", "bad_cps", "bad_name", "bad_backend", "bad_proto", "bad_bind",
-		"bad_port", "bad_listen", "bad_stderr", "bad_proxy_protocol", "bad_cert",
-		"bad_argv", "bad_field", "bad_upstream", "bad_user", "bad_id", "bad_config",
-		"bad_version", "bad_source", "bad_path", "public_allow", "upstream_on_exec",
-		"argv_on_proxy", "udp_nowait", "udp_tls", "listen_form", "drop_failed",
-		"drop_unsupported", "too_many_services", "duplicate_name", "malformed",
-		"bad_host", "bad_action", "bad_expiry", "bad_nonce", "expired", "expiry_too_far",
-		"oversized", "payload_mismatch", "bad_signature", "replay", "bad_control_pubkey",
-		"control_pubkey_changed", "not_enrolled", "source_local", "peer_unidentified",
-		"peer_uid", "grant_path", "metrics_addr", "bad_table", "bad_order", "started",
-		"busy", "restart_required", "closed", "ready", "backend", "bad_key", "bad_addr",
-		"key_perm", "root_refused", "wait_allow", "udp_idle_required", "pid_mismatch",
-		"pid_owner", "pidfd_unsupported", "bad_run_as", "run_as_mismatch",
-		"lease_state", "lease_state_cold", "lease_state_bad", "lease_state_full",
-		"drop_required", "drop_denied", "id_unlisted", "bad_ids", "lab_fleet", "state_dir",
-		"child_caps", "child_fds", "child_timeout", "exec_failed", "kill_failed", "unix_unreachable",
-		"run_as_required", "root_required", "bad_seq", "lease_stale", "seq_required",
-		"lease_state_legacy", "lease_state_mismatch", "lease_state_ahead":
-		return true
-	default:
-		return false
-	}
+	return codes.Known(s)
 }
 
 func (s *Server) logger() *slog.Logger {
