@@ -28,7 +28,7 @@ sinetd version --json
 sinetd --skill
 ```
 
-- `check` loads and validates the file as the daemon would, including, for a local file, that each program exists and each private key has a layout the daemon can read. Silent with exit 0 when usable.
+- `check` loads and validates the file as the daemon would, including, for a local file, that each program exists and each TLS key has a layout the `run_as` identity can read; without `run_as` it judges keys as the user running it, so a root `check` without `run_as` proves nothing about the daemon's keys. Silent with exit 0 when usable.
 - `debug` says whether one peer address is admitted by one service's allow list. It does not bind or connect.
 - `setup-dirs --print` shows the state directories the daemon needs, as steps (`create`, `ok`, `refuse`) and `systemd-tmpfiles` lines, and changes nothing.
 - `codes` prints every code with its meaning and fix; `version` prints the build, the formats it reads, and its features.
@@ -41,14 +41,14 @@ sinetd setup-dirs --config /etc/sinetd/sinetd.toml
 sinetd reset-state --config /etc/sinetd/sinetd.toml
 ```
 
-- `reload` sends SIGHUP to the pid in `--pid` or `pid_file`. A bad new config keeps the running generation; `"ok": true` means the signal was delivered, not that the new file loaded. Some changes return `restart_required` and need a unit restart.
+- `reload` sends SIGHUP to the pid in `--pid` or `pid_file`. A bad new config keeps the running generation; `"ok": true` means the signal was delivered, not that the new file loaded. The daemon logs why a reload failed, for example `restart_required` for a change that needs a unit restart, while `sinetd reload` itself still reports success. A changed control key makes the daemon exit (`control_pubkey_changed`).
 - `setup-dirs` (root, at boot) creates the state directories owned by `run_as`. As another user it prints the plan and fails with `root_required`.
 - `reset-state` (root, break-glass, daemon stopped) removes a fleet daemon's lease state file so the next start is cold. Only for leases stuck at `lease_stale` because the mark ran ahead.
 - `sinetd run` is the daemon itself. Never start it yourself.
 
 ## Reading results
 
-Exit 0 is success, 1 is a failed check or command, 2 is usage. Without `--json`, a failure prints its code on stderr (`setup-dirs` and `reset-state` print the whole reason). With `--json` stdout is exactly one JSON object on one line; stderr still gets the human line.
+Exit 0 is success, 1 is a failed check or command, 2 is usage. Without `--json`, a failure prints its code on stderr; `setup-dirs` and `reset-state` print the whole reason once the config has loaded. With `--json` stdout is exactly one JSON object on one line; stderr still gets the human line.
 
 Every object starts with `"v": 1` and `"ok"`. On failure it has `"code"` (a stable code), `"message"` (that code's meaning from the catalog), and detail such as `"service"` or `"field"`. Field names never change within `"v": 1`; new fields may appear, so ignore ones you do not know.
 
@@ -63,9 +63,9 @@ Every object starts with `"v": 1` and `"ok"`. On failure it has `"code"` (a stab
 - `debug`: `decision` is `accept` or `deny`; `rule` is `allow` (with the matching `net` and its `index` in `allow`), `no_match`, `empty_allow` (an empty list denies everyone) or `bad_peer` (not an IP address).
 - `setup-dirs`: each step has an `action`; a `refuse` step's `message` says what is wrong with which path.
 - `reload`: `pid_file` is the file signalled.
-- An unknown or misplaced flag is exit 2 with code `usage`; `--json` is not accepted by `run` or `reset-state`, and `setup-dirs` takes it only with `--print`.
+- An unknown or misplaced flag is exit 2, and with `--json` on the line stdout gets a `usage` object; `--json` is not accepted by `run` or `reset-state`, and `setup-dirs` takes it only with `--print`.
 
-For any code, look it up with `sinetd codes --json` and follow its `fix`. The common ones: `config_perm` (fix the file's owner or mode), `key_perm` (fix a private key's mode), `drop_required` (an exec service needs its own `user` and `group`), `wait_allow`, `public_allow`, `exec_not_found`, `state_dir` (run `setup-dirs --print`), `pid_mismatch` (restart the unit instead of reload), `backend` (an error with no stable code; its text is withheld, so check the files and processes involved).
+For any code, look it up with `sinetd codes --json` and follow its `fix`. The common ones: `config_perm` (fix the config or pid file's owner or mode), `bad_cert` (also a private key with the wrong owner or mode), `drop_required` (an exec service needs its own `user` and `group`), `wait_allow`, `public_allow`, `exec_not_found` (under sahinit also a program outside `/usr`), `state_dir` (run `setup-dirs --print`), `pid_mismatch` (restart the unit instead of reload), `backend` (an error with no stable code; its text is withheld, so check the files and processes involved).
 
 `sinetd version --json` lists `config_schemas`, `lease_payloads`, `state_formats` and `features` (for example `require_seq`, `setup_dirs`, `lab_exec_as_daemon`). Test for a feature there before relying on it.
 
@@ -79,6 +79,8 @@ For any code, look it up with `sinetd codes --json` and follow its `fix`. The co
 - sinetd does not defend against a process running as the daemon's own uid. Run the daemon as a dedicated uid that nothing else uses.
 - A daemon killed outright (SIGKILL, a crash) cannot end its children; they keep serving until the supervisor's cgroup kill.
 - `lab_exec_as_daemon` lets a child run as the daemon, which can then take the daemon over. It is for a developer machine only, never production, and is refused in fleet mode.
+- Under sahinit a child can execute only programs under `/usr`, so a command elsewhere passes `check` but fails every connection with `exec_not_found`. A child can read `/etc/sinetd` except the keys, and `/usr`.
+- A local user who can fill `nonce_file`'s filesystem makes every grant fail with `lease_state`, and the listeners lapse.
 - A child can bind a loopback port while that port's real upstream is down and receive what sinetd proxies there. Unix upstreams under `upstream_root` avoid this.
 - `check` does not prove the daemon can search a key's directory. It reads this host's files and addresses (programs, keys, the public address), so a pass on one host does not carry to another.
 - A fleet lease lives at most 300 seconds. After a restart without usable state the daemon is cold: it refuses a lease that expires within 300 seconds of its start (`lease_state_cold`), and a lapsed lease closes the listeners while the process stays up.

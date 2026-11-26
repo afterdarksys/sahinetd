@@ -241,7 +241,7 @@ func TestVersion(t *testing.T) {
 	want := `{"v":1,"ok":true,"name":"sinetd","version":"$V","commit":"$C","go":"$GO","config_schemas":["sinetd/1"],"lease_payloads":["sinetd-listen-v1","sinetd-listen-v2"],"state_formats":["sinetd-state/2"],"features":["codes","json","lab_exec_as_daemon","require_seq","reset_state","run_as","setuid_to","setup_dirs","skill","version"]}` + "\n"
 	norm := strings.Replace(strings.Replace(strings.Replace(out, `"version":"`+got.Version+`"`, `"version":"$V"`, 1), `"commit":"`+got.Commit+`"`, `"commit":"$C"`, 1), `"go":"`+got.Go+`"`, `"go":"$GO"`, 1)
 	if norm != want {
-		t.Fatalf("version --json\n got %s\nwant %s", norm, want)
+		t.Errorf("version --json\n got %s\nwant %s", norm, want)
 	}
 	// The parsers accept exactly these names.
 	if _, err := config.Parse([]byte("version = \""+config.Schema+"\"\n\n[daemon]\nsource = \"local\"\n"), "/x"); err != nil {
