@@ -204,11 +204,17 @@ func TestPlanDirsMatchesText(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "exists"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if os.Geteuid() == 0 {
+		if err := os.Chown(filepath.Join(dir, "exists"), uid, gid); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.Symlink(dir, filepath.Join(dir, "link")); err != nil {
 		t.Fatal(err)
 	}
-	f := &config.File{Source: "local", RunAs: true, RunUID: uid, RunGID: gid,
-		PIDFile: filepath.Join(dir, "new", "sinetd.pid"), MetricsNet: "unix", MetricsAddr: filepath.Join(dir, "link", "m.sock")}
+	f := &config.File{Source: "fleet", RunAs: true, RunUID: uid, RunGID: gid,
+		GrantSocket: filepath.Join(dir, "new", "g.sock"), NonceFile: filepath.Join(dir, "exists", "nonces"),
+		MetricsNet: "unix", MetricsAddr: filepath.Join(dir, "link", "m.sock")}
 	var buf bytes.Buffer
 	plan, perr := PlanDirs(f, false, &buf)
 	var want strings.Builder
@@ -228,7 +234,14 @@ func TestPlanDirsMatchesText(t *testing.T) {
 	for _, l := range plan.Tmpfiles {
 		want.WriteString(l + "\n")
 	}
-	if buf.String() != want.String() || len(plan.Steps) < 2 || perr == nil {
+	actions := map[string]bool{}
+	for _, s := range plan.Steps {
+		actions[s.Action] = true
+	}
+	if !actions["create"] || !actions["ok"] || !actions["refuse"] {
+		t.Fatalf("the plan does not cover every action: %+v", plan.Steps)
+	}
+	if buf.String() != want.String() || perr == nil {
 		t.Fatalf("text %q\nplan %q (err %v)", buf.String(), want.String(), perr)
 	}
 }

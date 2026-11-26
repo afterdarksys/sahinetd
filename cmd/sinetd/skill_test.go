@@ -400,6 +400,11 @@ func TestSkillHonest(t *testing.T) {
 			t.Errorf("%s refuses --json but is listed read-only", c)
 		}
 	}
+	// Codes are looked up and their fix proposed to the person, never
+	// followed by the agent.
+	if !strings.Contains(text, "propose its `fix` to the person") || strings.Contains(strings.ToLower(text), "follow its") {
+		t.Error("the skill must say to propose a code's fix to the person, not follow it")
+	}
 	// The debug rules are described as the binary documents them.
 	if !strings.Contains(text, "`decision` is `accept` or `deny`") {
 		t.Error("decision values")
