@@ -73,9 +73,11 @@ func dispatch(args []string) int {
 
 const usageLine = "usage: sinetd check|run|reload|debug|setup-dirs|reset-state [--config path]"
 
+// usageText is every usage line, as a usage error prints them.
+const usageText = usageLine + "\n       sinetd codes|version [--json]; sinetd --skill"
+
 func usage() {
-	fmt.Fprintln(stderr, usageLine)
-	fmt.Fprintln(stderr, "       sinetd codes|version [--json]; sinetd --skill")
+	fmt.Fprintln(stderr, usageText)
 }
 
 func fail(err error) int {

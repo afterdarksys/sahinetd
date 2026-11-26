@@ -15,11 +15,10 @@ package main
 // token or file content is read into a result.
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -131,30 +130,41 @@ func writeJSON(v any) {
 	_ = enc.Encode(v)
 }
 
-// wantJSON reports whether --json (in any spelling the flag package
-// accepts as true) is on the command line before a "--" terminator. It
-// decides only how a usage error is reported.
+// valueFlags are the flags that take the next argument as their value.
+var valueFlags = map[string]bool{"config": true, "pid": true, "service": true, "peer": true}
+
+// wantJSON reports whether --json is given as a flag before a "--"
+// terminator: -json, --json, or --json=<value> for any value
+// strconv.ParseBool reads as true. An argument that is the value of
+// another flag (--config --json names a file "--json") is not a request.
+// It decides only how a usage error is reported.
 func wantJSON(args []string) bool {
-	for _, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "--" {
 			return false
 		}
-		name, val, hasVal := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-"), "=")
-		if !strings.HasPrefix(a, "-") || name != "json" {
+		if len(a) < 2 || a[0] != '-' {
 			continue
 		}
-		if !hasVal {
-			return true
-		}
-		if b, err := strconv.ParseBool(val); err == nil && b {
-			return true
+		name, val, hasVal := strings.Cut(strings.TrimPrefix(a[1:], "-"), "=")
+		switch {
+		case name == "json":
+			if !hasVal {
+				return true
+			}
+			if b, err := strconv.ParseBool(val); err == nil && b {
+				return true
+			}
+		case valueFlags[name] && !hasVal:
+			i++
 		}
 	}
 	return false
 }
 
 func usageJSON() usageResult {
-	return usageResult{V: 1, Code: jsonUsage, Message: meaning(jsonUsage), Usage: usageLine}
+	return usageResult{V: 1, Code: jsonUsage, Message: meaning(jsonUsage), Usage: usageText}
 }
 
 // meaning is the catalog's sentence for code.
@@ -249,8 +259,9 @@ func reloadJSON(res reloadResult, err error) int {
 	return 0
 }
 
-// setupJSON runs setup-dirs --print into a buffer and reports the steps
-// and tmpfiles lines it wrote. It never applies: --json needs --print.
+// setupJSON runs setup-dirs --print and reports its plan from the
+// structured steps (serve.PlanDirs), not from its text. It never applies:
+// --json needs --print.
 func setupJSON(cfg string, f *config.File, err error) int {
 	res := setupResult{V: 1, Config: cfg, Steps: []setupStep{}, Tmpfiles: []string{}}
 	if err != nil {
@@ -260,16 +271,16 @@ func setupJSON(cfg string, f *config.File, err error) int {
 		writeJSON(res)
 		return fail(err)
 	}
-	var buf bytes.Buffer
-	err = serve.SetupDirs(f, false, &buf)
-	steps, tmpfiles, perr := parseSetup(buf.Bytes())
-	if perr != nil {
-		res.Code = serve.Code(perr)
-		res.Message = meaning(res.Code)
-		writeJSON(res)
-		return fail(perr)
+	plan, err := serve.PlanDirs(f, false, io.Discard)
+	for _, st := range plan.Steps {
+		step := setupStep{Action: st.Action, Path: st.Path, Message: st.Message}
+		if st.Action == "create" {
+			step.Owner = strconv.Itoa(st.UID) + ":" + strconv.Itoa(st.GID)
+			step.Mode = fmt.Sprintf("%04o", st.Mode)
+		}
+		res.Steps = append(res.Steps, step)
 	}
-	res.Steps, res.Tmpfiles = steps, tmpfiles
+	res.Tmpfiles = append(res.Tmpfiles, plan.Tmpfiles...)
 	if err != nil {
 		res.Code = serve.Code(err)
 		res.Message = meaning(res.Code)
@@ -279,44 +290,4 @@ func setupJSON(cfg string, f *config.File, err error) int {
 	res.OK = true
 	writeJSON(res)
 	return 0
-}
-
-// parseSetup reads the lines serve.SetupDirs writes: "create PATH U:G
-// MODE", "ok PATH", "refuse MESSAGE", then a "# systemd-tmpfiles" header
-// and "d ..." lines. Any other line is an error (backend), so the two
-// forms cannot drift apart silently.
-func parseSetup(b []byte) ([]setupStep, []string, error) {
-	steps, tmpfiles := []setupStep{}, []string{}
-	inTmpfiles := false
-	sc := bufio.NewScanner(bytes.NewReader(b))
-	for sc.Scan() {
-		line := sc.Text()
-		switch {
-		case inTmpfiles && strings.HasPrefix(line, "d "):
-			tmpfiles = append(tmpfiles, line)
-		case !inTmpfiles && line == "# systemd-tmpfiles equivalent:":
-			inTmpfiles = true
-		case !inTmpfiles && strings.HasPrefix(line, "create "):
-			rest := strings.TrimPrefix(line, "create ")
-			i := strings.LastIndexByte(rest, ' ')
-			j := -1
-			if i > 0 {
-				j = strings.LastIndexByte(rest[:i], ' ')
-			}
-			if j <= 0 {
-				return nil, nil, fmt.Errorf("setup-dirs line %q", line)
-			}
-			steps = append(steps, setupStep{Action: "create", Path: rest[:j], Owner: rest[j+1 : i], Mode: rest[i+1:]})
-		case !inTmpfiles && strings.HasPrefix(line, "ok "):
-			steps = append(steps, setupStep{Action: "ok", Path: strings.TrimPrefix(line, "ok ")})
-		case !inTmpfiles && strings.HasPrefix(line, "refuse "):
-			steps = append(steps, setupStep{Action: "refuse", Message: strings.TrimPrefix(line, "refuse ")})
-		default:
-			return nil, nil, fmt.Errorf("setup-dirs line %q", line)
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return nil, nil, err
-	}
-	return steps, tmpfiles, nil
 }

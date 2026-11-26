@@ -90,6 +90,36 @@ func stateDirs(f *config.File) []stateDir {
 // (no run_as), root_refused (run_as uid or gid 0), state_dir (a refusal),
 // root_required (apply as a user other than root).
 func SetupDirs(f *config.File, apply bool, out io.Writer) error {
+	_, err := PlanDirs(f, apply, out)
+	return err
+}
+
+// DirStep is one line SetupDirs prints, as data: Action "create" (Path,
+// UID, GID, Mode), "ok" (Path) or "refuse" (Message, the reason).
+type DirStep struct {
+	Action   string
+	Path     string
+	UID, GID int
+	Mode     uint32
+	Message  string
+}
+
+// DirPlan is what SetupDirs did or would do: its steps and the
+// systemd-tmpfiles lines, the same content as its text.
+type DirPlan struct {
+	Steps    []DirStep
+	Tmpfiles []string
+}
+
+// PlanDirs is SetupDirs, returning the steps and tmpfiles lines it wrote
+// to out as a DirPlan.
+func PlanDirs(f *config.File, apply bool, out io.Writer) (DirPlan, error) {
+	plan := DirPlan{Steps: []DirStep{}, Tmpfiles: []string{}}
+	err := setupDirs(f, apply, out, &plan)
+	return plan, err
+}
+
+func setupDirs(f *config.File, apply bool, out io.Writer, plan *DirPlan) error {
 	if f == nil {
 		return errors.New("bad_config")
 	}
@@ -101,7 +131,7 @@ func SetupDirs(f *config.File, apply bool, out io.Writer) error {
 	}
 	if apply && os.Geteuid() != 0 {
 		// Show what is needed, change nothing.
-		if err := SetupDirs(f, false, out); err != nil {
+		if err := setupDirs(f, false, out, plan); err != nil {
 			return err
 		}
 		return errors.New("root_required: setup-dirs creates and chowns directories as root")
@@ -111,11 +141,13 @@ func SetupDirs(f *config.File, apply bool, out io.Writer) error {
 	for _, d := range dirs {
 		leaves[d.path] = d.mode
 	}
-	w := &setupWalk{apply: apply, out: out, uid: f.RunUID, gid: f.RunGID, leaves: leaves, said: map[string]bool{}}
+	w := &setupWalk{apply: apply, out: out, uid: f.RunUID, gid: f.RunGID, leaves: leaves, said: map[string]bool{}, plan: plan}
 	var firstErr error
 	for _, d := range dirs {
 		if err := w.walk(d.path); err != nil {
-			fmt.Fprintf(out, "refuse %s\n", strings.TrimPrefix(err.Error(), "state_dir: "))
+			msg := strings.TrimPrefix(err.Error(), "state_dir: ")
+			fmt.Fprintf(out, "refuse %s\n", msg)
+			plan.Steps = append(plan.Steps, DirStep{Action: "refuse", Message: msg})
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -123,7 +155,9 @@ func SetupDirs(f *config.File, apply bool, out io.Writer) error {
 	}
 	fmt.Fprintln(out, "# systemd-tmpfiles equivalent:")
 	for _, d := range dirs {
-		fmt.Fprintf(out, "d %s %04o %d %d -\n", d.path, d.mode, f.RunUID, f.RunGID)
+		line := fmt.Sprintf("d %s %04o %d %d -", d.path, d.mode, f.RunUID, f.RunGID)
+		fmt.Fprintln(out, line)
+		plan.Tmpfiles = append(plan.Tmpfiles, line)
 	}
 	return firstErr
 }
@@ -134,14 +168,30 @@ type setupWalk struct {
 	uid, gid int
 	leaves   map[string]uint32
 	said     map[string]bool
+	plan     *DirPlan
 }
 
-func (w *setupWalk) say(format, p string, args ...any) {
+// create and ok print a step once per path and record it in the plan.
+func (w *setupWalk) create(p string, owner, group int, mode uint32) {
 	if w.said[p] {
 		return
 	}
 	w.said[p] = true
-	fmt.Fprintf(w.out, format+"\n", append([]any{p}, args...)...)
+	fmt.Fprintf(w.out, "create %s %d:%d %04o\n", p, owner, group, mode)
+	if w.plan != nil {
+		w.plan.Steps = append(w.plan.Steps, DirStep{Action: "create", Path: p, UID: owner, GID: group, Mode: mode})
+	}
+}
+
+func (w *setupWalk) ok(p string) {
+	if w.said[p] {
+		return
+	}
+	w.said[p] = true
+	fmt.Fprintf(w.out, "ok %s\n", p)
+	if w.plan != nil {
+		w.plan.Steps = append(w.plan.Steps, DirStep{Action: "ok", Path: p})
+	}
 }
 
 // walk opens path from "/" one component at a time without following a
@@ -169,7 +219,7 @@ func (w *setupWalk) walk(path string) error {
 				for j := i; j < len(names); j++ {
 					q := "/" + strings.Join(names[:j+1], "/")
 					o, g, m := w.wants(q)
-					w.say("create %s %d:%d %04o", q, o, g, m)
+					w.create(q, o, g, m)
 				}
 				return nil
 			}
@@ -184,7 +234,7 @@ func (w *setupWalk) walk(path string) error {
 			return err
 		}
 	}
-	w.say("ok %s", path)
+	w.ok(path)
 	return nil
 }
 
@@ -218,7 +268,7 @@ func (w *setupWalk) mkdir(dfd int, name, p string, owner, group int, mode uint32
 		unix.Close(fd)
 		return -1, fmt.Errorf("state_dir: chmod %s: %w", p, err)
 	}
-	w.say("create %s %d:%d %04o", p, owner, group, mode)
+	w.create(p, owner, group, mode)
 	return fd, nil
 }
 

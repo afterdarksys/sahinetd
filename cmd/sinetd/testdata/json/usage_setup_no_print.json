@@ -1,1 +1,1 @@
-{"v":1,"ok":false,"code":"usage","message":"The command line is not one sinetd accepts.","usage":"usage: sinetd check|run|reload|debug|setup-dirs|reset-state [--config path]"}
+{"v":1,"ok":false,"code":"usage","message":"The command line is not one sinetd accepts.","usage":"usage: sinetd check|run|reload|debug|setup-dirs|reset-state [--config path]\n       sinetd codes|version [--json]; sinetd --skill"}

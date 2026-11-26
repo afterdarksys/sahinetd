@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"flag"
 	"net"
@@ -304,8 +303,11 @@ func TestDebugRuleAgrees(t *testing.T) {
 }
 
 func TestWantJSON(t *testing.T) {
-	yes := [][]string{{"--json"}, {"-json"}, {"check", "--json=true"}, {"x", "-json=1"}, {"a", "--json", "--", "b"}}
-	no := [][]string{nil, {"json"}, {"--json=false"}, {"--json=x"}, {"--", "--json"}, {"--jsonx"}, {"---json"}}
+	yes := [][]string{{"--json"}, {"-json"}, {"check", "--json=true"}, {"x", "-json=1"}, {"a", "--json", "--", "b"},
+		{"--json=T"}, {"--skill", "--json"}, {"nope", "--json"}, {"check", "--config=--json", "--json"}, {"check", "--config", "x", "--json"},
+		{"check", "--bogus", "--json"}}
+	no := [][]string{nil, {"json"}, {"--json=false"}, {"--json=x"}, {"--", "--json"}, {"--jsonx"}, {"---json"},
+		{"check", "--config", "--json"}, {"debug", "--service", "--json", "--peer", "1.1.1.1"}, {"reload", "--pid", "--json"}, {"check", "-config", "--json"}}
 	for _, a := range yes {
 		if !wantJSON(a) {
 			t.Errorf("%q: want JSON", a)
@@ -318,22 +320,3 @@ func TestWantJSON(t *testing.T) {
 	}
 }
 
-// parseSetup reads every line serve.SetupDirs writes and refuses others.
-func TestParseSetup(t *testing.T) {
-	in := "create /a b/c 0:0 0755\nok /x\nrefuse /y is a symlink\n# systemd-tmpfiles equivalent:\nd /x 0700 1 2 -\n"
-	steps, tmp, err := parseSetup([]byte(in))
-	if err != nil || len(steps) != 3 || steps[0] != (setupStep{Action: "create", Path: "/a b/c", Owner: "0:0", Mode: "0755"}) ||
-		steps[1] != (setupStep{Action: "ok", Path: "/x"}) || steps[2] != (setupStep{Action: "refuse", Message: "/y is a symlink"}) ||
-		len(tmp) != 1 || tmp[0] != "d /x 0700 1 2 -" {
-		t.Fatalf("%+v %q %v", steps, tmp, err)
-	}
-	for _, bad := range []string{"nope\n", "create /a\n", "# systemd-tmpfiles equivalent:\nok /x\n", "d /x 0700 1 2 -\n"} {
-		if _, _, err := parseSetup([]byte(bad)); err == nil {
-			t.Errorf("%q accepted", bad)
-		}
-	}
-	var buf bytes.Buffer
-	if _, _, err := parseSetup(buf.Bytes()); err != nil {
-		t.Fatal(err)
-	}
-}

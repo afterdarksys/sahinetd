@@ -189,3 +189,46 @@ func TestStateDirsList(t *testing.T) {
 		t.Errorf("fleet with upstream_root: %s", got)
 	}
 }
+
+// PlanDirs's steps and tmpfiles lines are exactly the text SetupDirs
+// prints, so the --json form built from them cannot disagree with it.
+func TestPlanDirsMatchesText(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, gid := os.Geteuid(), os.Getegid()
+	if uid == 0 {
+		uid, gid = 65532, 65532
+	}
+	if err := os.Mkdir(filepath.Join(dir, "exists"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	f := &config.File{Source: "local", RunAs: true, RunUID: uid, RunGID: gid,
+		PIDFile: filepath.Join(dir, "new", "sinetd.pid"), MetricsNet: "unix", MetricsAddr: filepath.Join(dir, "link", "m.sock")}
+	var buf bytes.Buffer
+	plan, perr := PlanDirs(f, false, &buf)
+	var want strings.Builder
+	for _, s := range plan.Steps {
+		switch s.Action {
+		case "create":
+			fmt.Fprintf(&want, "create %s %d:%d %04o\n", s.Path, s.UID, s.GID, s.Mode)
+		case "ok":
+			fmt.Fprintf(&want, "ok %s\n", s.Path)
+		case "refuse":
+			fmt.Fprintf(&want, "refuse %s\n", s.Message)
+		default:
+			t.Fatalf("action %q", s.Action)
+		}
+	}
+	want.WriteString("# systemd-tmpfiles equivalent:\n")
+	for _, l := range plan.Tmpfiles {
+		want.WriteString(l + "\n")
+	}
+	if buf.String() != want.String() || len(plan.Steps) < 2 || perr == nil {
+		t.Fatalf("text %q\nplan %q (err %v)", buf.String(), want.String(), perr)
+	}
+}

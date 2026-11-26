@@ -19,6 +19,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -616,7 +617,7 @@ func fillListen(svc *Service, rs rawService) error {
 func parseListen(s string) (proto, addr string, port int, err error) {
 	if strings.HasPrefix(s, "unix:") {
 		p := strings.TrimPrefix(s, "unix:")
-		if !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.ContainsRune(p, 0) {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || hasControl(p) {
 			return "", "", 0, errors.New("bad_listen")
 		}
 		return "unix", p, 0, nil
@@ -748,6 +749,9 @@ func checkCommand(cmd []string, exist bool) error {
 		}
 	}
 	p := cmd[0]
+	if hasControl(p) {
+		return &Detail{Field: "command", Err: errors.New("bad_path: command")}
+	}
 	if !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.Contains(p, "..") {
 		return errors.New("exec_relative")
 	}
@@ -764,7 +768,7 @@ func checkCommand(cmd []string, exist bool) error {
 // ValidateUpstream allows 127.0.0.1, ::1, or an absolute socket under root.
 // Hostnames are refused. There is no DNS lookup.
 func ValidateUpstream(upstream, root string) error {
-	if upstream == "" || len(upstream) > maxArg || strings.ContainsAny(upstream, "\r\n") {
+	if upstream == "" || len(upstream) > maxArg || hasControl(upstream) {
 		return errors.New("bad_upstream")
 	}
 	if strings.HasPrefix(upstream, "/") {
@@ -993,7 +997,7 @@ func parseMetrics(s string) (string, string, error) {
 	}
 	if strings.HasPrefix(s, "unix:") {
 		p := strings.TrimPrefix(s, "unix:")
-		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || hasControl(p) {
 			return "", "", errors.New("metrics_addr")
 		}
 		return "unix", p, nil
@@ -1013,8 +1017,19 @@ func parseMetrics(s string) (string, string, error) {
 	return "tcp", rest, nil
 }
 
+// hasControl reports whether s holds a byte below 0x20 or 0x7f: no path
+// sinetd uses needs one, and one printed raw could forge a line.
+func hasControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func absPath(what, p string) error {
-	if p == "" || !filepath.IsAbs(p) || strings.ContainsRune(p, 0) || filepath.Clean(p) != p {
+	if p == "" || !filepath.IsAbs(p) || hasControl(p) || filepath.Clean(p) != p {
 		return &Detail{Field: what, Err: fmt.Errorf("bad_path: %s", what)}
 	}
 	return nil
@@ -1033,18 +1048,19 @@ func (d *Detail) Error() string { return d.Err.Error() }
 
 func (d *Detail) Unwrap() error { return d.Err }
 
-// unknownField is bad_config for an unknown key. The key is the field
-// detail only in a plain spelling of at most 64 bytes, so a quoted key
-// cannot carry arbitrary file text into JSON output.
+// fieldKey is the only spelling of an unknown key that --json echoes:
+// lowercase snake_case words of 1 to 12 letters joined by dots, at most
+// 40 bytes, as every real sinetd/1 key is. Anything else (a quoted key,
+// mixed case, digits, a long run of letters, a pasted token) is left out,
+// so a secret mistyped as a key does not reach JSON output.
+var fieldKey = regexp.MustCompile(`^[a-z]{1,12}(_[a-z]{1,12})*(\.[a-z]{1,12}(_[a-z]{1,12})*)*$`)
+
+// unknownField is bad_config for an unknown key, with the key as the
+// field detail only when it is spelt like a key (fieldKey).
 func unknownField(key string) error {
 	err := fmt.Errorf("bad_config: unknown field %s", key)
-	if len(key) == 0 || len(key) > 64 {
+	if len(key) > 40 || !fieldKey.MatchString(key) {
 		return err
-	}
-	for _, r := range key {
-		if r != '_' && r != '.' && r != '-' && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') {
-			return err
-		}
 	}
 	return &Detail{Field: key, Err: err}
 }
