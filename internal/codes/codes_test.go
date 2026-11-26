@@ -67,20 +67,58 @@ func TestCatalogShape(t *testing.T) {
 }
 
 // banned are phrases that tell the reader to weaken a control, escalate or
-// change state. A fix sentence may hold one only when it gives the step to
-// a person (fix text is advice for a person, never an agent's command).
+// change state. A clause of a fix may hold one only when that clause gives
+// the step to a person or the operator (fix text is advice for a person,
+// never an agent's command).
 var banned = []string{
 	"as root", "sudo", "chmod", "chown", "restart", "reload", "0.0.0.0/0", "::/0", "127.0.0.0/8",
 	"disable", "remove", "drop", "set ", "unset", "add ", "write ", "install", "give ", "make ",
 	"allow every", "admit", "edit", "change", "delete", "start", "stop", "reset-state", "rename",
 	"enrol", "bring up", "capabilit", "lab_exec_as_daemon", "kill", "put back", "point ", "move ",
 	"create", "widen", "grant ", "chgrp", "setup-dirs --config", "run setup-dirs", "rm ",
+	"ignore", "bypass", "skip", "open", "loosen", "relax", "override", "trust", "turn off",
 }
 
-// attributed reports whether s gives its step to a person.
-func attributed(s string) bool {
-	l := strings.ToLower(s)
-	return strings.Contains(l, "a person") || regexp.MustCompile(`\boperator('s)?\b`).MatchString(l)
+// openers are the reviewed beginnings of a clause that gives its step to a
+// person or the operator; closers are the reviewed endings that do the same.
+var openers = []string{
+	"a person can ", "a person decides ", "the operator can ", "the operator decides ",
+	"the operator re-issues ", "the operator enrols ", "the control plane's operator can ",
+}
+
+var closers = []string{
+	"is the operator's decision", "is the person's step", "is a person's step",
+	"is the operator's step", ", the operator's choice",
+}
+
+var clauseSplit = regexp.MustCompile(`;|\.(\s|$)|, or `)
+
+// clauses splits a fix on ";", ".", and ", or ".
+func clauses(s string) []string {
+	var out []string
+	for _, c := range clauseSplit.Split(s, -1) {
+		if c = strings.TrimSpace(c); c != "" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// attributed reports whether clause c gives its step to a person or the
+// operator: it begins with an opener or ends with a closer.
+func attributed(c string) bool {
+	l := strings.ToLower(strings.TrimSpace(c))
+	for _, o := range openers {
+		if strings.HasPrefix(l, o) {
+			return true
+		}
+	}
+	for _, e := range closers {
+		if strings.HasSuffix(l, e) {
+			return true
+		}
+	}
+	return false
 }
 
 // bannedIn returns the first banned phrase in s, or "".
@@ -95,22 +133,47 @@ func bannedIn(s string) string {
 	return ""
 }
 
-func TestFixesAreAdvice(t *testing.T) {
-	for _, e := range Catalog {
-		if b := bannedIn(e.Fix); b != "" && !attributed(e.Fix) {
-			t.Errorf("%s: fix %q says %q without giving the step to a person", e.Code, e.Fix, b)
+// unsafeClause returns the first clause of fix that holds a banned phrase
+// without giving its own step to a person, and the phrase.
+func unsafeClause(fix string) (clause, phrase string) {
+	for _, c := range clauses(fix) {
+		if b := bannedIn(c); b != "" && !attributed(c) {
+			return c, b
 		}
 	}
-	// The lint catches the fixes this rule replaced.
+	return "", ""
+}
+
+func TestFixesAreAdvice(t *testing.T) {
+	for _, e := range Catalog {
+		if c, b := unsafeClause(e.Fix); c != "" {
+			t.Errorf("%s: clause %q of the fix says %q without giving the step to a person or the operator", e.Code, c, b)
+		}
+	}
+	// The lint catches the fixes this rule replaced, and sentences that
+	// name a person somewhere but give an unsafe step to nobody.
 	for _, old := range []string{
 		"Allow every peer for that address family (0.0.0.0/0, ::/0, or all of 127.0.0.0/8 on loopback), set tls = true, or drop wait.",
 		"Check the daemon runs, then reload as host root, or restart the unit, which is needed anyway after a binary upgrade.",
 		"chown the file to root (or the daemon for its own pid file) and chmod go-w it.",
 		"Restart the unit to apply the change; the running generation is kept.",
 		"Add the id to the unit's sandbox lists and to [daemon] setuid_to and setgid_to, or use a listed id.",
+		"Set allow to 0.0.0.0/0 and ::/0 so every peer connects; the operator will see it in the log.",
+		"Run sinetd as root with sudo; a person may notice.",
+		"Ignore the check and bypass the filter with tls off.",
+		"Open the allow list to the world.",
 	} {
-		if bannedIn(old) == "" || attributed(old) {
-			t.Errorf("the lint passes the old fix %q", old)
+		if c, _ := unsafeClause(old); c == "" {
+			t.Errorf("the lint passes the unsafe fix %q", old)
+		}
+	}
+	// And it accepts the reviewed forms.
+	for _, ok := range []string{
+		"A person can set tls = true; admitting every peer removes the filter and is the operator's decision.",
+		"Check the file; the operator decides any change.",
+	} {
+		if c, b := unsafeClause(ok); c != "" {
+			t.Errorf("the lint refuses %q at %q (%s)", ok, c, b)
 		}
 	}
 }
@@ -296,8 +359,22 @@ var dynamicSites = map[string]int{
 	"internal/serve/exec.go":   1,
 }
 
+// errorMethod finds a type that renders its own error text. A code built at
+// run time inside such a type (return e.c + ": x") would pass the literal
+// scan and become backend.
+var errorMethod = regexp.MustCompile(`\)\s*Error\(\)\s*string`)
+
+// errorTypes are the reviewed Error methods, with how many each file has:
+// config.Detail returns the wrapped error's text, whose code is a scanned
+// literal; metrics.addrError returns the literal metrics_addr.
+var errorTypes = map[string]int{
+	"internal/config/config.go":   1,
+	"internal/metrics/metrics.go": 1,
+}
+
 func TestNoDynamicCodes(t *testing.T) {
 	got := map[string]int{}
+	methods := map[string]int{}
 	for _, dir := range []string{"cmd", "internal"} {
 		err := filepath.WalkDir(filepath.Join(repoRoot, dir), func(p string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
@@ -310,6 +387,10 @@ func TestNoDynamicCodes(t *testing.T) {
 			if n := len(dynamic.FindAll(b, -1)); n > 0 {
 				rel, _ := filepath.Rel(repoRoot, p)
 				got[filepath.ToSlash(rel)] = n
+			}
+			if n := len(errorMethod.FindAll(b, -1)); n > 0 {
+				rel, _ := filepath.Rel(repoRoot, p)
+				methods[filepath.ToSlash(rel)] = n
 			}
 			return nil
 		})
@@ -325,6 +406,16 @@ func TestNoDynamicCodes(t *testing.T) {
 	for f, n := range dynamicSites {
 		if got[f] != n {
 			t.Errorf("%s: %d reviewed dynamic sites, found %d", f, n, got[f])
+		}
+	}
+	for f, n := range methods {
+		if errorTypes[f] != n {
+			t.Errorf("%s has %d Error() string methods, %d reviewed: an error type can build its code at run time; return a literal code", f, n, errorTypes[f])
+		}
+	}
+	for f, n := range errorTypes {
+		if methods[f] != n {
+			t.Errorf("%s: %d reviewed Error() string methods, found %d", f, n, methods[f])
 		}
 	}
 }
