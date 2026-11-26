@@ -319,4 +319,3 @@ func TestWantJSON(t *testing.T) {
 		}
 	}
 }
-
